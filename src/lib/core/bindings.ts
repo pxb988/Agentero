@@ -428,6 +428,11 @@ export const commands = {
 	 */
 	paperCitationCheckList: (args: PaperCitationCheckListArgs, options?: InvokeOptions) => __TAURI_INVOKE<ApiResult_Serialize<CitationCheckSidecar_Serialize | null>>("paper_citation_check_list", { args }, options),
 	/**
+	 * Store a full text the user supplies for one cited reference, so the claim
+	 * check can read it when the open-access copy sits behind a login wall.
+	 */
+	paperClaimEvidenceAttach: (args: PaperClaimEvidenceAttachArgs, options?: InvokeOptions) => __TAURI_INVOKE<ApiResult_Serialize<string>>("paper_claim_evidence_attach", { args }, options),
+	/**
 	 * Which other papers in the vault also cite one reference. Reads every
 	 * reference sidecar (same matching rules as the reference panel's
 	 * "In library" check), so it stays a lazy, per-expand lookup.
@@ -4485,6 +4490,8 @@ export type DecisionSettings_Deserialize = {
 	smartHighlight?: boolean,
 	/**  How many smart-highlight batches may be in flight. One of 1, 2, 4, 16. */
 	smartHighlightConcurrency?: number,
+	/**  Maximum number of scoring questions in one smart-highlight request. */
+	smartHighlightQuestionLimit?: number,
 	/**  Seconds for one smart-highlight batch, starting when its request is sent. */
 	smartHighlightTimeoutSecs?: number,
 };
@@ -4508,6 +4515,8 @@ export type DecisionSettings_Serialize = {
 	smartHighlight: boolean,
 	/**  How many smart-highlight batches may be in flight. One of 1, 2, 4, 16. */
 	smartHighlightConcurrency: number,
+	/**  Maximum number of scoring questions in one smart-highlight request. */
+	smartHighlightQuestionLimit: number,
 	/**  Seconds for one smart-highlight batch, starting when its request is sent. */
 	smartHighlightTimeoutSecs: number,
 };
@@ -7339,6 +7348,14 @@ export type PaperAssetsStatus = {
 export type PaperCitationCheckListArgs = {
 	vaultPath: string,
 	path: string,
+};
+
+export type PaperClaimEvidenceAttachArgs = {
+	vaultPath: string,
+	path: string,
+	citationId: string,
+	/**  Local file the user picked (PDF, TXT or Markdown). */
+	sourcePath: string,
 };
 
 /**  Uniform result shape for every entry (camelCase matches the frontend). */

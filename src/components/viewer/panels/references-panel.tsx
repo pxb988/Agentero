@@ -1,3 +1,4 @@
+import { open } from "@tauri-apps/plugin-dialog";
 import {
 	AlertTriangle,
 	ArrowUpRight,
@@ -35,16 +36,19 @@ import {
 import { useCitationCheckSidecar } from "@/hooks/use-citation-check-sidecar";
 import { useCitationImport } from "@/hooks/use-citation-import";
 import { usePaperRefsSidecar } from "@/hooks/use-paper-refs-sidecar";
+import { copyTextToClipboard } from "@/lib/core/clipboard";
 import { errorText } from "@/lib/core/error";
-import { notifyError } from "@/lib/core/notify";
+import { notifyError, notifySuccess } from "@/lib/core/notify";
 import { openExternalUrl } from "@/lib/core/open-external";
 import { cn } from "@/lib/core/utils";
 import {
+	attachClaimEvidence,
 	type Citation,
 	citationExternalUrl,
 	citationImportIdentifier,
 	enqueueCitationCheck,
 	enqueueClaimCheck,
+	matchedRecordBibtex,
 	paperRefsParse,
 } from "@/lib/paper/refs";
 import { joinVaultPath } from "@/lib/vault/path";
@@ -131,6 +135,18 @@ export function ReferencesPanel({
 		}
 	}, [vaultPath, paperPath, check, t]);
 
+	// An unforced run only looks up what an earlier run could not settle.
+	const runRetryFailed = useCallback(async () => {
+		if (!vaultPath || !paperPath) return;
+		try {
+			await enqueueCitationCheck(vaultPath, paperPath, false);
+		} catch (error) {
+			notifyError(t("references.checkFailed"), {
+				description: errorText(error),
+			});
+		}
+	}, [vaultPath, paperPath, t]);
+
 	const runParse = useCallback(
 		async (force: boolean) => {
 			if (!vaultPath || !paperPath) return;
@@ -159,6 +175,35 @@ export function ReferencesPanel({
 			});
 		}
 	}, [vaultPath, paperPath, t]);
+
+	// Attach a full text the user supplies for one cited reference, then let
+	// the claim check read it.
+	const attachEvidence = useCallback(
+		async (citationId: string) => {
+			if (!vaultPath || !paperPath) return;
+			try {
+				const selected = await open({
+					multiple: false,
+					filters: [
+						{
+							name: t("references.claimsAttachFilter"),
+							extensions: ["pdf", "txt", "md"],
+						},
+					],
+				});
+				const sourcePath = typeof selected === "string" ? selected : null;
+				if (!sourcePath) return;
+				await attachClaimEvidence(vaultPath, paperPath, citationId, sourcePath);
+				notifySuccess(t("references.claimsAttachDone"));
+				await enqueueClaimCheck(vaultPath, paperPath, false);
+			} catch (error) {
+				notifyError(t("references.claimsAttachFailed"), {
+					description: errorText(error),
+				});
+			}
+		},
+		[vaultPath, paperPath, t],
+	);
 
 	const openMatched = useCallback(
 		(citation: Citation) => {
@@ -327,6 +372,7 @@ export function ReferencesPanel({
 					visibleCount={visible.length}
 					active={statusFilter}
 					onSelect={setStatusFilter}
+					onRetryFailed={() => void runRetryFailed()}
 				/>
 			) : null}
 			<div
@@ -360,6 +406,7 @@ export function ReferencesPanel({
 						claims={check.claims}
 						summary={check.claimSummary}
 						citationById={byId}
+						onAttachEvidence={(citationId) => void attachEvidence(citationId)}
 					/>
 				) : null}
 			</div>
@@ -438,6 +485,16 @@ type CheckStatusFilter = "all" | "verified" | "minor" | "major" | "error";
 type ClaimEntry = import("@/lib/paper/refs").CitationClaimEntry;
 type ClaimSummary = import("@/lib/paper/refs").CitationClaimSummary;
 
+/** Verdict chips in review order: what needs a human look comes last. */
+const CLAIM_VERDICT_ORDER = [
+	"supported",
+	"contradicted",
+	"inconclusive",
+	"no-text",
+	"paywalled",
+	"error",
+] as const;
+
 /**
  * Tier-2 section below the reference list: every in-text claim with its
  * verdict and the verbatim evidence passage. Visible only after the claim
@@ -447,12 +504,27 @@ function ClaimCheckSection({
 	claims,
 	summary,
 	citationById,
+	onAttachEvidence,
 }: {
 	claims: ClaimEntry[];
 	summary?: ClaimSummary;
 	citationById: Map<string, Citation>;
+	onAttachEvidence: (citationId: string) => void;
 }) {
 	const { t } = useTranslation("viewer");
+	const [filter, setFilter] = useState<string>("all");
+	const counts = useMemo(() => {
+		const map = new Map<string, number>();
+		for (const claim of claims) {
+			map.set(claim.verdict, (map.get(claim.verdict) ?? 0) + 1);
+		}
+		return map;
+	}, [claims]);
+	const visible =
+		filter === "all"
+			? claims
+			: claims.filter((claim) => claim.verdict === filter);
+	const inconclusive = counts.get("inconclusive") ?? 0;
 	return (
 		<section className="mt-3 border-t border-border/60 pt-2">
 			<div className="flex items-center gap-1.5 px-1 pb-1">
@@ -467,12 +539,51 @@ function ClaimCheckSection({
 					{summary ? t("references.claimsTotal", { count: summary.total }) : ""}
 				</span>
 			</div>
+			<div className="flex flex-wrap items-center gap-1 px-1 pb-1 text-[11px] leading-4">
+				<button
+					type="button"
+					aria-pressed={filter === "all"}
+					className={cn(
+						"rounded-full border px-1.5 py-0.5 transition-colors",
+						filter === "all"
+							? "border-primary/40 bg-primary/10 text-foreground"
+							: "border-border/60 text-muted-foreground hover:text-foreground",
+					)}
+					onClick={() => setFilter("all")}
+				>
+					{t("references.claimsFilterAll")}
+				</button>
+				{CLAIM_VERDICT_ORDER.filter((verdict) => counts.get(verdict)).map(
+					(verdict) => (
+						<button
+							key={verdict}
+							type="button"
+							aria-pressed={filter === verdict}
+							className={cn(
+								"rounded-full border px-1.5 py-0.5 transition-colors",
+								filter === verdict
+									? "border-primary/40 bg-primary/10 text-foreground"
+									: "border-border/60 text-muted-foreground hover:text-foreground",
+							)}
+							onClick={() => setFilter(filter === verdict ? "all" : verdict)}
+						>
+							{t(`references.claimVerdict.${verdict}`)} · {counts.get(verdict)}
+						</button>
+					),
+				)}
+			</div>
+			{inconclusive > 0 && filter !== "inconclusive" ? (
+				<p className="px-1 pb-1 text-[11px] leading-4 text-muted-foreground">
+					{t("references.claimsReviewHint", { count: inconclusive })}
+				</p>
+			) : null}
 			<ul className="space-y-1">
-				{claims.map((claim) => (
+				{visible.map((claim) => (
 					<li key={claim.claimId}>
 						<ClaimCard
 							claim={claim}
 							citation={citationById.get(claim.citationId)}
+							onAttachEvidence={onAttachEvidence}
 						/>
 					</li>
 				))}
@@ -485,9 +596,11 @@ function ClaimCheckSection({
 function ClaimCard({
 	claim,
 	citation,
+	onAttachEvidence,
 }: {
 	claim: ClaimEntry;
 	citation?: Citation;
+	onAttachEvidence: (citationId: string) => void;
 }) {
 	const { t } = useTranslation("viewer");
 	const verdict = claim.verdict;
@@ -535,6 +648,22 @@ function ClaimCard({
 					</span>
 				) : null}
 			</div>
+			{verdict === "paywalled" ? (
+				<p className="mt-1 text-[11px] leading-4 text-muted-foreground">
+					{t("references.claimsPaywallHint")}
+				</p>
+			) : null}
+			{verdict === "paywalled" ||
+			verdict === "no-text" ||
+			verdict === "error" ? (
+				<button
+					type="button"
+					className="mt-1 text-[11px] leading-4 text-primary hover:underline"
+					onClick={() => onAttachEvidence(claim.citationId)}
+				>
+					{t("references.claimsAttach")}
+				</button>
+			) : null}
 			{claim.evidence ? (
 				<blockquote className="mt-1.5 line-clamp-3 border-l-2 border-border/60 pl-2 text-[11px] leading-4 text-muted-foreground italic">
 					{claim.evidence}
@@ -553,12 +682,14 @@ function CitationCheckSummaryRow({
 	visibleCount,
 	active,
 	onSelect,
+	onRetryFailed,
 }: {
 	summary: CitationCheckSummary;
 	/** Rows currently visible (text filter + status filter applied). */
 	visibleCount: number;
 	active: CheckStatusFilter;
 	onSelect: (next: CheckStatusFilter) => void;
+	onRetryFailed: () => void;
 }) {
 	const { t } = useTranslation("viewer");
 	const chips: {
@@ -636,8 +767,15 @@ function CitationCheckSummaryRow({
 					: ""}
 			</span>
 			{summary.failed > 0 ? (
-				<p className="w-full pl-1 text-amber-600 dark:text-amber-500">
+				<p className="flex w-full flex-wrap items-center gap-1 pl-1 text-amber-600 dark:text-amber-500">
 					{t("references.checkRetryHint")}
+					<button
+						type="button"
+						className="underline hover:no-underline"
+						onClick={onRetryFailed}
+					>
+						{t("references.checkRetryFailed")}
+					</button>
 				</p>
 			) : null}
 		</div>
@@ -655,8 +793,10 @@ function ReferenceCardBody({
 }) {
 	const { t } = useTranslation("viewer");
 	const m = citation.metadata;
+	const [copied, setCopied] = useState(false);
 	const matched = Boolean(citation.localMatch);
 	const status = entry?.status;
+	const matchedRecord = entry?.matched ?? null;
 
 	const metaParts = [
 		m.authors?.length
@@ -734,23 +874,43 @@ function ReferenceCardBody({
 					) : null}
 				</ul>
 			) : null}
-			{entry?.matched && entry.status !== "verified" ? (
-				<button
-					type="button"
-					className="mt-1 block truncate text-left text-[11px] leading-4 text-primary hover:underline"
-					title={entry.matched.title}
-					onClick={(event) => {
-						event.stopPropagation();
-						const link = entry.matched?.doi
-							? `https://doi.org/${entry.matched.doi}`
-							: entry.matched?.arxivId
-								? `https://arxiv.org/abs/${entry.matched.arxivId}`
-								: null;
-						if (link) openExternalUrl(link);
-					}}
-				>
-					{t("references.checkOpenRecord")} · {entry.matched.title}
-				</button>
+			{matchedRecord && status !== "verified" ? (
+				<div className="mt-1 flex items-baseline gap-2">
+					<button
+						type="button"
+						className="min-w-0 flex-1 truncate text-left text-[11px] leading-4 text-primary hover:underline"
+						title={matchedRecord.title}
+						onClick={(event) => {
+							event.stopPropagation();
+							const link = matchedRecord.doi
+								? `https://doi.org/${matchedRecord.doi}`
+								: matchedRecord.arxivId
+									? `https://arxiv.org/abs/${matchedRecord.arxivId}`
+									: null;
+							if (link) openExternalUrl(link);
+						}}
+					>
+						{t("references.checkOpenRecord")} · {matchedRecord.title}
+					</button>
+					<button
+						type="button"
+						className="shrink-0 text-[11px] leading-4 text-primary hover:underline"
+						onClick={(event) => {
+							event.stopPropagation();
+							void copyTextToClipboard(matchedRecordBibtex(matchedRecord)).then(
+								() => {
+									setCopied(true);
+									setTimeout(() => setCopied(false), 1500);
+								},
+								(error) => notifyError(error),
+							);
+						}}
+					>
+						{copied
+							? t("references.checkCopied")
+							: t("references.checkCopyRecord")}
+					</button>
+				</div>
 			) : null}
 		</>
 	);

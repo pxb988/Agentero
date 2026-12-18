@@ -83,8 +83,14 @@ export type CitationClaimEntry = {
 	claimId: string;
 	sentence: string;
 	citationId: string;
-	/** supported | contradicted | inconclusive | no-text | error. */
-	verdict: "supported" | "contradicted" | "inconclusive" | "no-text" | "error";
+	/** supported | contradicted | inconclusive | no-text | paywalled | error. */
+	verdict:
+		| "supported"
+		| "contradicted"
+		| "inconclusive"
+		| "no-text"
+		| "paywalled"
+		| "error";
 	/** Verbatim passage from the cited paper that settles the verdict. */
 	evidence?: string;
 	/** library | open-access-pdf. */
@@ -140,6 +146,28 @@ export async function enqueueClaimCheck(
 	await callApiResult(
 		() => commands.jobClaimCheckEnqueue({ vaultPath, path, force }),
 		{ fallback: "claim check enqueue failed" },
+	);
+}
+
+/**
+ * Store a full text the user supplies for one cited reference, so the claim
+ * check can read it when the open-access copy is behind a login wall.
+ */
+export async function attachClaimEvidence(
+	vaultPath: string,
+	path: string,
+	citationId: string,
+	sourcePath: string,
+): Promise<void> {
+	await callApi(
+		() =>
+			commands.paperClaimEvidenceAttach({
+				vaultPath,
+				path,
+				citationId,
+				sourcePath,
+			}),
+		{ fallback: "attach claim evidence failed" },
 	);
 }
 
@@ -269,4 +297,39 @@ export function citationExternalUrl(citation: Citation): string | null {
 	if (doi?.trim()) return `https://doi.org/${doi.trim()}`;
 	if (arxivId?.trim()) return `https://arxiv.org/abs/${arxivId.trim()}`;
 	return null;
+}
+
+type MatchedRecord = NonNullable<CitationCheckEntry["matched"]>;
+
+function bibtexKey(record: MatchedRecord): string {
+	const surname =
+		record.authors?.[0]?.trim().split(/\s+/).pop()?.toLowerCase() ??
+		"reference";
+	const year = record.year != null ? String(record.year) : "";
+	const ascii = `${surname}${year}`.replace(/[^a-z0-9]/g, "");
+	return ascii || "reference";
+}
+
+/**
+ * BibTeX entry for the record a reference matched, so a drifted bibliography
+ * entry can be replaced with the authoritative one.
+ */
+export function matchedRecordBibtex(record: MatchedRecord): string {
+	const fields: [string, string | undefined][] = [
+		["title", record.title],
+		[
+			"author",
+			record.authors?.length ? record.authors.join(" and ") : undefined,
+		],
+		["year", record.year != null ? String(record.year) : undefined],
+		["journal", record.venue],
+		["doi", record.doi],
+		["eprint", record.arxivId],
+		["url", record.doi ? `https://doi.org/${record.doi}` : undefined],
+	];
+	const body = fields
+		.filter(([, value]) => value?.trim())
+		.map(([name, value]) => `  ${name} = {${(value ?? "").trim()}}`)
+		.join(",\n");
+	return `@article{${bibtexKey(record)},\n${body}\n}`;
 }

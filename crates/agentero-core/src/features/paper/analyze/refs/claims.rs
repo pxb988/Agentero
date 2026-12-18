@@ -436,24 +436,117 @@ fn parse_marker_numbers(marker: &str) -> Vec<usize> {
     numbers
 }
 
-/// The cited paper's full text for one claim: a matched library paper's
-/// `PAPER.md`, else the open-access PDF recorded by the tier-1 match.
-/// Returns `(text, source)`; `(None, _)` when no full text is available.
+/// What a claim's evidence lookup produced.
+pub enum EvidenceOutcome {
+    /// Full text was found: `(text, source)`.
+    Text(String, EvidenceSource),
+    /// The cited paper has no usable full text.
+    NoText,
+    /// The full text exists but sits behind a paywall or a login wall.
+    Paywalled,
+    /// The lookup itself failed (network, oversized body, ...).
+    Failed,
+}
+
+/// Directory under a paper's `source/` holding full texts the user attached
+/// for individual references (`{citation_id}.pdf|txt|md`).
+pub const ATTACHED_EVIDENCE_DIR: &str = "agentero-claim-evidence";
+
+/// Citation ids come from the sidecar and reach this from the renderer, so
+/// only a conservative file-name alphabet is accepted.
+fn attached_evidence_stem(citation_id: &str) -> Option<String> {
+    let id = citation_id.trim();
+    if id.is_empty() || id.len() > 120 {
+        return None;
+    }
+    id.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .then(|| id.to_string())
+}
+
+/// Store a full text the user supplies for one cited reference. Returns the
+/// stored file name.
+pub fn attach_claim_evidence(
+    vault: &Path,
+    paper_path: &str,
+    citation_id: &str,
+    source: &Path,
+) -> Result<String, AppError> {
+    let stem = attached_evidence_stem(citation_id)
+        .ok_or_else(|| AppError::message("invalid citation id"))?;
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| matches!(e.as_str(), "pdf" | "txt" | "md"))
+        .ok_or_else(|| AppError::message("attach a PDF, TXT or Markdown file"))?;
+    let dir = vault
+        .join(paper_path)
+        .join("source")
+        .join(ATTACHED_EVIDENCE_DIR);
+    std::fs::create_dir_all(&dir)?;
+    let file_name = format!("{stem}.{ext}");
+    std::fs::copy(source, dir.join(&file_name))?;
+    Ok(file_name)
+}
+
+/// Text of a full text the user attached for this reference, when there is one.
+fn attached_evidence_text(vault: &Path, paper_path: &str, citation_id: &str) -> Option<String> {
+    let stem = attached_evidence_stem(citation_id)?;
+    let dir = vault
+        .join(paper_path)
+        .join("source")
+        .join(ATTACHED_EVIDENCE_DIR);
+    for ext in ["pdf", "txt", "md"] {
+        let Ok(bytes) = std::fs::read(dir.join(format!("{stem}.{ext}"))) else {
+            continue;
+        };
+        let text = if ext == "pdf" {
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            {
+                extract_pdf_text(&bytes)
+            }
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            {
+                None
+            }
+        } else {
+            String::from_utf8(bytes).ok()
+        };
+        if let Some(text) = text {
+            let trimmed = text.trim();
+            if trimmed.chars().count() > 500 {
+                return Some(cap_chars(trimmed, MAX_EVIDENCE_CHARS));
+            }
+        }
+    }
+    None
+}
+
+/// The cited paper's full text for one claim: a full text the user attached
+/// for this reference, else a matched library paper's `PAPER.md`, else the
+/// open-access PDF recorded by the tier-1 match.
 pub async fn claim_evidence(
     vault: &Path,
+    paper_path: &str,
     citation: &Citation,
     matched: Option<&MatchedRecord>,
-) -> Result<(Option<String>, EvidenceSource), AppError> {
+) -> EvidenceOutcome {
+    // A full text the user attached for this reference wins over everything
+    // else: it is the one they vouched for.
+    if let Some(text) = attached_evidence_text(vault, paper_path, &citation.id) {
+        return EvidenceOutcome::Text(text, EvidenceSource::Library);
+    }
     // Library paper: PAPER.md is the derived body text.
     if let Some(local) = citation.local_match.as_ref() {
         let paper_md = vault.join(&local.paper_path).join("PAPER.md");
         if let Ok(text) = std::fs::read_to_string(&paper_md) {
             let trimmed = text.trim();
             if trimmed.chars().count() > 500 {
-                return Ok((
-                    Some(cap_chars(trimmed, MAX_EVIDENCE_CHARS)),
+                return EvidenceOutcome::Text(
+                    cap_chars(trimmed, MAX_EVIDENCE_CHARS),
                     EvidenceSource::Library,
-                ));
+                );
             }
         }
     }
@@ -467,55 +560,75 @@ pub async fn claim_evidence(
         .map(str::trim)
         .filter(|u| !u.is_empty())
     {
-        let bytes = download_pdf(url).await?;
-        if let Some(text) = extract_pdf_text(&bytes) {
-            let trimmed = text.trim();
-            if trimmed.chars().count() > 500 {
-                return Ok((
-                    Some(cap_chars(trimmed, MAX_EVIDENCE_CHARS)),
-                    EvidenceSource::OpenAccessPdf,
-                ));
+        match download_pdf(url).await {
+            Ok(bytes) => {
+                if let Some(text) = extract_pdf_text(&bytes) {
+                    let trimmed = text.trim();
+                    if trimmed.chars().count() > 500 {
+                        return EvidenceOutcome::Text(
+                            cap_chars(trimmed, MAX_EVIDENCE_CHARS),
+                            EvidenceSource::OpenAccessPdf,
+                        );
+                    }
+                }
+            }
+            Err(DownloadError::Paywalled) => return EvidenceOutcome::Paywalled,
+            Err(DownloadError::Other(message)) => {
+                log::warn!(target: "agentero::paper", "claim evidence download failed: {message}");
+                return EvidenceOutcome::Failed;
             }
         }
     }
-    Ok((None, EvidenceSource::Library))
+    EvidenceOutcome::NoText
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+enum DownloadError {
+    /// The publisher answered with an auth wall.
+    Paywalled,
+    Other(String),
 }
 
 /// Plain GET with a size cap. Network failures, non-2xx responses and
 /// oversized bodies return `Err` so callers can tell "could not fetch" from
-/// "the cited paper has no full text".
+/// "the cited paper has no full text"; an auth wall is reported separately.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-async fn download_pdf(url: &str) -> Result<Vec<u8>, AppError> {
+async fn download_pdf(url: &str) -> Result<Vec<u8>, DownloadError> {
     let client = crate::http::client_with(
         std::time::Duration::from_secs(60),
         4,
         crate::http::USER_AGENT,
-    )?;
+    )
+    .map_err(|e| DownloadError::Other(e.to_string()))?;
     let mut response = client
         .get(url)
         .timeout(std::time::Duration::from_secs(60))
         .send()
         .await
-        .map_err(|e| AppError::message(format!("evidence download: {e}")))?;
+        .map_err(|e| DownloadError::Other(format!("evidence download: {e}")))?;
     if !response.status().is_success() {
-        return Err(AppError::message(format!(
-            "evidence download HTTP {}",
-            response.status()
-        )));
+        let status = response.status();
+        // 401/402/403/451 mean the paper needs a login or a subscription:
+        // tell the user instead of retrying.
+        return Err(if matches!(status.as_u16(), 401 | 402 | 403 | 451) {
+            DownloadError::Paywalled
+        } else {
+            DownloadError::Other(format!("evidence download HTTP {status}"))
+        });
     }
     if let Some(len) = response.content_length() {
         if len > MAX_PDF_BYTES {
-            return Err(AppError::message("evidence PDF too large"));
+            return Err(DownloadError::Other("evidence PDF too large".into()));
         }
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|e| AppError::message(e.to_string()))?
+        .map_err(|e| DownloadError::Other(e.to_string()))?
     {
         if bytes.len() as u64 + chunk.len() as u64 > MAX_PDF_BYTES {
-            return Err(AppError::message("evidence PDF too large"));
+            return Err(DownloadError::Other("evidence PDF too large".into()));
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -586,6 +699,42 @@ fn tokenize(text: &str) -> Vec<String> {
         .map(|t| t.trim().to_lowercase())
         .filter(|t| t.chars().count() > 3 && !STOPWORDS.contains(&t.as_str()))
         .collect()
+}
+
+/// Whether a model-quoted evidence passage really occurs in the passages we
+/// handed the model. Re-wrapping, case and soft-hyphen drift is tolerated so a
+/// re-flowed quote still counts; anything else counts as not grounded.
+pub fn quote_is_grounded(quote: &str, passages: &[String]) -> bool {
+    let needle = normalize_for_match(quote);
+    if needle.is_empty() {
+        return false;
+    }
+    passages
+        .iter()
+        .any(|passage| normalize_for_match(passage).contains(&needle))
+}
+
+fn normalize_for_match(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        // Soft hyphens and zero-width spaces appear in PDF text extraction.
+        if ch == '\u{00ad}' || ch == '\u{200b}' {
+            continue;
+        }
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        for lower in ch.to_lowercase() {
+            out.push(lower);
+        }
+    }
+    out
 }
 
 /// Read the citation-check sidecar for tier-2 input (matched records).
@@ -685,5 +834,50 @@ We build on \citet[AlexNet]{early} and on the transformer of \cite{vit}.
         assert_eq!(find_bracket_marker("no markers here"), None);
         // Markdown links and footnotes are not citation markers.
         assert_eq!(find_bracket_marker("[see figure] and [5]"), Some(17));
+    }
+
+    #[test]
+    fn quote_is_grounded_tolerates_rewrapping_but_not_fabrication() {
+        let passages = vec![
+            "Open-vocabulary segmentation benefits from CLIP features and large-scale pretraining."
+                .to_string(),
+        ];
+        // Re-wrapped and case-shifted quotes still count as grounded.
+        assert!(quote_is_grounded(
+            "benefits from CLIP features\nand large-scale pretraining",
+            &passages
+        ));
+        assert!(quote_is_grounded("BENEFITS FROM CLIP FEATURES", &passages));
+        // A quote that is not in the passages is not grounded.
+        assert!(!quote_is_grounded(
+            "benefits from diffusion features",
+            &passages
+        ));
+        assert!(!quote_is_grounded("   ", &passages));
+    }
+
+    #[test]
+    fn attached_evidence_is_stored_and_read_back() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let vault = dir.path();
+        let source = vault.join("full-text.txt");
+        std::fs::write(&source, "x".repeat(600)).expect("write source");
+
+        let stored =
+            attach_claim_evidence(vault, "papers/demo", "cite-doe2020", &source).expect("attach");
+        assert_eq!(stored, "cite-doe2020.txt");
+        assert!(vault
+            .join("papers/demo/source/agentero-claim-evidence/cite-doe2020.txt")
+            .is_file());
+        let text = attached_evidence_text(vault, "papers/demo", "cite-doe2020").expect("text");
+        assert_eq!(text.chars().count(), 600);
+
+        // Path separators in the id and unsupported file types are refused.
+        assert!(attach_claim_evidence(vault, "papers/demo", "../escape", &source).is_err());
+        let docx = vault.join("paper.docx");
+        std::fs::write(&docx, "x").expect("write docx");
+        assert!(attach_claim_evidence(vault, "papers/demo", "cite-doe2020", &docx).is_err());
+        // Nothing attached for another reference.
+        assert!(attached_evidence_text(vault, "papers/demo", "cite-other").is_none());
     }
 }

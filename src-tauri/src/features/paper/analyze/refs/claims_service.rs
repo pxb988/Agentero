@@ -12,8 +12,8 @@ use crate::core::decision::SystemOneProvider;
 use crate::core::error::AppError;
 use agentero_core::features::paper::analyze::refs;
 use agentero_core::features::paper::analyze::refs::{
-    claim_evidence, extract_claims, top_passages, ClaimCandidate, ClaimCheckEntry,
-    ClaimCheckSummary,
+    claim_evidence, extract_claims, quote_is_grounded, top_passages, ClaimCandidate,
+    ClaimCheckEntry, ClaimCheckSummary, EvidenceOutcome,
 };
 use agentero_core::features::paper::with_paper_target;
 use futures_util::stream::{self, StreamExt};
@@ -79,6 +79,7 @@ pub async fn check_claims(
     let total = claims.len();
     let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let vault: PathBuf = vault.to_path_buf();
+    let paper_rel = paper_path.to_string();
     let entries: Vec<ClaimCheckEntry> = stream::iter(claims)
         .map(|claim| {
             let provider = provider.clone();
@@ -86,12 +87,14 @@ pub async fn check_claims(
             let citation = citation_by_id.get(&claim.citation_id).cloned();
             let matched = matched_by_id.get(&claim.citation_id).cloned();
             let vault = vault.clone();
+            let paper_rel = paper_rel.clone();
             let done = done.clone();
             let on_progress = &on_progress;
             async move {
                 let entry = verify_claim(
                     provider,
                     &vault,
+                    &paper_rel,
                     claim,
                     citation.as_ref(),
                     matched.as_ref(),
@@ -120,6 +123,7 @@ pub async fn check_claims(
 async fn verify_claim(
     provider: Arc<SystemOneProvider>,
     vault: &Path,
+    paper_path: &str,
     claim: ClaimCandidate,
     citation: Option<&refs::Citation>,
     matched: Option<&refs::MatchedRecord>,
@@ -148,17 +152,22 @@ async fn verify_claim(
 
     // Evidence full text: the library paper's PAPER.md, or the open-access
     // PDF the tier-1 match recorded. A fetch that fails is reported as a
-    // failure, not as "the cited paper has no text".
-    let (evidence_text, source) = match claim_evidence(vault, citation, matched).await {
-        Ok(pair) => pair,
-        Err(_) => {
+    // failure, not as "the cited paper has no text"; an auth wall is
+    // reported as needing access.
+    let (text, source) = match claim_evidence(vault, paper_path, citation, matched).await {
+        EvidenceOutcome::Text(text, source) => (text, source),
+        EvidenceOutcome::NoText => {
+            entry.verdict = "no-text".into();
+            return entry;
+        }
+        EvidenceOutcome::Paywalled => {
+            entry.verdict = "paywalled".into();
+            return entry;
+        }
+        EvidenceOutcome::Failed => {
             entry.verdict = "error".into();
             return entry;
         }
-    };
-    let Some(text) = evidence_text else {
-        entry.verdict = "no-text".into();
-        return entry;
     };
     let passages = top_passages(&claim.sentence, &text, PASSAGES_PER_CLAIM);
     if passages.is_empty() {
@@ -219,7 +228,22 @@ async fn verify_claim(
                 .map(str::trim)
                 .filter(|t| !t.is_empty() && t.chars().count() < 2000)
                 .map(str::to_string);
-            entry.evidence = evidence;
+            // A verdict the user cannot find in the cited text is not one they
+            // can check: keep the quote only when it really occurs in the
+            // passages we handed the model, and fall back to inconclusive.
+            let grounded = evidence
+                .as_deref()
+                .is_some_and(|quote| quote_is_grounded(quote, &passages));
+            if !grounded && matches!(entry.verdict.as_str(), "supported" | "contradicted") {
+                log::warn!(
+                    target: "agentero::paper",
+                    "claim {} verdict {} dropped: quoted evidence not found in the cited passages",
+                    claim.claim_id,
+                    entry.verdict
+                );
+                entry.verdict = "inconclusive".into();
+            }
+            entry.evidence = if grounded { evidence } else { None };
             entry.evidence_source = Some(source.as_str().into());
         }
         Err(e) => {
