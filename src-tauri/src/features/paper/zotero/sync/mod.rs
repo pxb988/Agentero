@@ -10,11 +10,12 @@ pub mod link;
 pub mod pull;
 pub mod push;
 
+use super::pdf_import::{ZoteroMainWarning, ZoteroPdfSkip};
 use crate::core::error::AppError;
 use crate::features::paper::catalog::papers;
 use crate::features::paper::zotero::db::{copy_zotero_sqlite, read_sync_items};
 use chrono::{DateTime, Utc};
-use pull::{PullOptions, PullReport, SyncConflict};
+use pull::{PullOptions, SyncConflict};
 use push::PushCandidate;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -30,6 +31,8 @@ pub struct ZoteroSyncArgs {
     pub pull_notes: bool,
     #[serde(default = "default_true")]
     pub pull_annotations: bool,
+    #[serde(default = "default_true")]
+    pub pull_attachments: bool,
     #[serde(default = "default_true")]
     pub push_notes: bool,
     /// Ignore watermarks and re-push every linked paper's NOTES.md (used to
@@ -58,7 +61,13 @@ pub struct ZoteroSyncResult {
     pub unlinked: usize,
     pub metadata_filled: usize,
     pub notes_pulled: usize,
+    /// Papers with new annotations, not the individual mark count.
     pub annotations_pulled: usize,
+    pub attachments_added: usize,
+    pub annotations_added: usize,
+    pub annotations_moved: usize,
+    pub attachment_skips: Vec<ZoteroPdfSkip>,
+    pub main_warnings: Vec<ZoteroMainWarning>,
     pub notes_pushed: usize,
     pub linkage_backfilled: usize,
     pub conflicts: Vec<SyncConflict>,
@@ -108,30 +117,20 @@ pub fn sync_zotero(
 
     let (conn, tmp_dir) = copy_zotero_sqlite(zotero_dir)?;
     let result = (|| -> Result<ZoteroSyncResult, AppError> {
-        let items = read_sync_items(&conn)?;
+        let items = read_sync_items(&conn, zotero_dir)?;
         progress(0, items.len(), "pull");
 
-        let pull_report: PullReport = pull::pull(
+        let mut out = pull::pull(
             vault,
             &items,
             &PullOptions {
                 metadata: args.pull_metadata,
                 notes: args.pull_notes,
                 annotations: args.pull_annotations,
+                pull_attachments: args.pull_attachments,
             },
             |current, total| progress(current, total, "pull"),
         )?;
-
-        let mut out = ZoteroSyncResult {
-            linked: pull_report.linked,
-            unlinked: pull_report.unlinked,
-            metadata_filled: pull_report.metadata_filled,
-            notes_pulled: pull_report.notes_added,
-            annotations_pulled: pull_report.annotations_added,
-            linkage_backfilled: pull_report.linkage_backfilled,
-            conflicts: pull_report.conflicts,
-            ..Default::default()
-        };
 
         if args.push_notes {
             progress(0, 0, "push");

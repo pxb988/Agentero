@@ -6,13 +6,14 @@
 //! deletions never remove vault papers.
 
 use super::link::{self, MatchedBy};
-use super::{file_newer_than, parse_dt};
+use super::{file_newer_than, parse_dt, ZoteroSyncResult};
 use crate::core::error::AppError;
 use crate::features::paper::catalog::papers;
 use crate::features::paper::import::map_zotero_item_to_record;
 use crate::features::paper::zotero::codec;
-use crate::features::paper::zotero::db::{
-    append_markdown_blocks, paper_pdf_file, persist_zotero_highlights, SyncItem,
+use crate::features::paper::zotero::db::{append_markdown_blocks, SyncItem};
+use crate::features::paper::zotero::pdf_import::{
+    import_item_pdfs, vault_scope, PdfImportOptions, ZoteroMainWarning,
 };
 use serde::Serialize;
 use std::fs;
@@ -23,6 +24,7 @@ pub struct PullOptions {
     pub metadata: bool,
     pub notes: bool,
     pub annotations: bool,
+    pub pull_attachments: bool,
 }
 
 /// One paper where both sides changed since the last sync; notes pull is
@@ -35,32 +37,23 @@ pub struct SyncConflict {
     pub reason: String,
 }
 
-#[derive(Debug, Default)]
-pub struct PullReport {
-    pub linked: usize,
-    pub unlinked: usize,
-    pub metadata_filled: usize,
-    pub notes_added: usize,
-    pub annotations_added: usize,
-    pub linkage_backfilled: usize,
-    pub conflicts: Vec<SyncConflict>,
-}
-
 /// Pull changes from already-read Zotero items into linked vault papers.
 pub(crate) fn pull(
     vault: &Path,
     items: &[SyncItem],
     opts: &PullOptions,
     progress: impl Fn(usize, usize),
-) -> Result<PullReport, AppError> {
+) -> Result<ZoteroSyncResult, AppError> {
     let index = link::build_catalog_index(vault)?;
-    let mut report = PullReport::default();
+    let mut report = ZoteroSyncResult::default();
     let total = items.len();
+    let scope = vault_scope(vault);
+    let mut marked_papers = std::collections::HashSet::new();
 
     for (idx, item) in items.iter().enumerate() {
         progress(idx, total);
         // Items without a title cannot map to a paper.
-        let Ok(meta) = map_zotero_item_to_record(&item.json) else {
+        let Ok(mut meta) = map_zotero_item_to_record(&item.json) else {
             report.unlinked += 1;
             continue;
         };
@@ -75,10 +68,16 @@ pub(crate) fn pull(
         };
         report.linked += 1;
 
-        let mut record = linked.record.clone();
+        let mut record = linked.record;
+        let title_only = linked.matched_by == MatchedBy::Title;
+        // Never upgrade a title collision to an exact match on the next pull.
+        if title_only {
+            meta.doi = None;
+            meta.arxiv_id = None;
+        }
 
         // Backfill the exact linkage when matched via a fallback key.
-        if linked.matched_by != MatchedBy::ZoteroId && record.zotero_item_id.is_none() {
+        if !title_only && record.zotero_item_id.is_none() {
             record.zotero_item_id = Some(item.item_id);
             report.linkage_backfilled += 1;
         }
@@ -126,17 +125,45 @@ pub(crate) fn pull(
                     });
                 } else if notes_path.is_file() && append_markdown_blocks(&notes_path, &fresh_notes)
                 {
-                    report.notes_added += 1;
+                    report.notes_pulled += 1;
                 }
             }
         }
 
-        if opts.annotations && !item.annotations.is_empty() {
-            let paper_dir = vault.join(&record.path);
-            if let Some(pdf) = paper_pdf_file(&paper_dir) {
-                if persist_zotero_highlights(&paper_dir, &pdf, &item.annotations) > 0 {
-                    report.annotations_added += 1;
+        // PDF discovery is independent of the notes watermark. A failed
+        // ledger or sidecar must not prevent the rest of the library syncing.
+        if opts.pull_attachments || (opts.annotations && !item.annotations.is_empty()) {
+            let options = PdfImportOptions {
+                copy: opts.pull_attachments,
+                scope,
+            };
+            let marks = if opts.annotations { &item.annotations[..] } else { &[] };
+            match import_item_pdfs(
+                &vault.join(&record.path),
+                item.item_key.as_deref(),
+                &item.attachments,
+                marks,
+                !title_only,
+                options,
+            ) {
+                Ok(outcome) => {
+                    if outcome.annotations_added > 0 {
+                        marked_papers.insert(record.path.clone());
+                    }
+                    report.attachments_added += outcome.attachments_added;
+                    report.annotations_added += outcome.annotations_added;
+                    report.annotations_moved += outcome.annotations_moved;
+                    report.attachment_skips.extend(outcome.skips);
+                    if let Some((current_file, suggested_file)) = outcome.main_warning {
+                        report.main_warnings.push(ZoteroMainWarning {
+                            paper_path: record.path.clone(),
+                            title: record.title.clone(),
+                            current_file,
+                            suggested_file,
+                        });
+                    }
                 }
+                Err(err) => report.errors.push(format!("{}: {err}", record.path)),
             }
         }
 
@@ -144,6 +171,7 @@ pub(crate) fn pull(
         record.zotero_last_synced = Some(now_iso());
         papers::upsert_paper(vault, &record)?;
     }
+    report.annotations_pulled = marked_papers.len();
     progress(total, total);
     Ok(report)
 }

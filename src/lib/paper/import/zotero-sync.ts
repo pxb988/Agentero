@@ -1,6 +1,6 @@
 /**
  * Bidirectional Zotero sync API (Host `zotero_sync`).
- * Pull: metadata fill / child notes / annotations → vault.
+ * Pull: metadata fill / child notes / PDF attachments / annotations → vault.
  * Push: NOTES.md → Agentero-marked Zotero child note (offline write,
  * Zotero must be closed; mandatory backup).
  */
@@ -25,6 +25,7 @@ export async function syncZotero(opts: {
 	zoteroDir: string;
 	pullMetadata: boolean;
 	pullNotes: boolean;
+	pullAttachments: boolean;
 	pullAnnotations: boolean;
 	pushNotes: boolean;
 	/** Ignore watermarks and re-push every linked paper (damage recovery). */
@@ -48,6 +49,7 @@ export async function syncZotero(opts: {
 					zoteroDir: opts.zoteroDir,
 					pullMetadata: opts.pullMetadata,
 					pullNotes: opts.pullNotes,
+					pullAttachments: opts.pullAttachments,
 					pullAnnotations: opts.pullAnnotations,
 					pushNotes: opts.pushNotes,
 					forcePush: opts.forcePush ?? false,

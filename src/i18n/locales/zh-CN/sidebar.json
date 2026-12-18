@@ -616,9 +616,9 @@
 		"summaryNotes": "为 {{count}} 篇已有论文补充了笔记",
 		"summaryStandaloneNotes": "已将 {{count}} 条独立笔记写入 notes/",
 		"summaryRelocated": "将 {{count}} 篇已有论文移入分类文件夹",
-		"summaryPdfs": "复制了 {{count}} 个 PDF",
+		"summaryPdfs": "复制了 {{count}} 份正文 PDF",
 		"summaryPruned": "清理了 {{count}} 条失效记录",
-		"summarySkipped": "{{count}} 篇已在论文库中（跳过）",
+		"summarySkipped": "{{count}} 篇已在论文库中，未重复建档",
 		"summaryIgnoredUnsupported": "已忽略 {{count}} 条不支持的 Zotero 条目",
 		"summaryDuplicates": "{{count}} 条重复 Zotero 条目已合并到已有论文（笔记已并入）",
 		"summaryErrors": "{{count}} 篇失败",
@@ -665,6 +665,28 @@
 		"noVault": "请先打开知识库。",
 		"desktopOnly": "从 AlphaXiv 导入需要桌面应用。"
 	},
+	"zoteroPdf": {
+		"attachments": "新增 {{count}} 份附加 PDF",
+		"added": "新增 {{count}} 条 PDF 批注",
+		"moved": "纠正了 {{count}} 条批注的 PDF 归属",
+		"checkMain": "{{count}} 篇论文的正文疑似不对（未替换）",
+		"compare": "当前正文：{{current}}；建议核对：{{suggested}}",
+		"skipped": "跳过 {{count}} 项 PDF 或批注",
+		"reason": {
+			"missing": "找不到源文件",
+			"unsupportedPath": "不支持相对链接路径",
+			"duplicate": "内容相同，已复用本地 PDF",
+			"locallyRemoved": "已在本地删除",
+			"copyDisabled": "未开启复制 PDF",
+			"locallyChanged": "本地文件已更改，保留原样",
+			"sourceChanged": "Zotero 源文件已更改，未覆盖本地文件",
+			"copyFailed": "无法复制文件",
+			"titleMatchOnly": "仅标题匹配，未复制 PDF",
+			"pdfUnavailable": "对应的本地 PDF 不可用",
+			"annotationEdited": "批注已编辑，保留原样",
+			"annotationUnverified": "无法定位或核实批注，未写入更改"
+		}
+	},
 	"zoteroSync": {
 		"button": "与 Zotero 同步",
 		"title": "与 Zotero 同步",
@@ -672,6 +694,7 @@
 		"detecting": "正在查找你的 Zotero 文库…",
 		"pullMetadata": "拉取元数据（仅填补空字段）",
 		"pullNotes": "拉取 Zotero 笔记",
+		"pullAttachments": "拉取 PDF 附件",
 		"pullAnnotations": "拉取 PDF 批注",
 		"pushNotes": "将 NOTES.md 推送回 Zotero",
 		"forcePush": "强制重推所有论文（忽略变更时间戳）",

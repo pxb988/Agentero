@@ -12004,6 +12004,19 @@ export type ZoteroItemInfo_Serialize = {
 	collections: number[],
 };
 
+/**
+ *  A paper whose existing main PDF is not the one the rules would pick.
+ *  Reported only — swapping it would have to rewrite every mark's scope.
+ */
+export type ZoteroMainWarning = {
+	paperPath: string,
+	title: string,
+	/**  File name of the current main PDF. */
+	currentFile: string,
+	/**  File name of the attachment the rules would choose. */
+	suggestedFile: string,
+};
+
 export type ZoteroMigrateArgs = ZoteroMigrateArgs_Serialize | ZoteroMigrateArgs_Deserialize;
 
 export type ZoteroMigrateArgs_Deserialize = {
@@ -12127,6 +12140,16 @@ export type ZoteroMigrateResult_Deserialize = {
 	mergedDuplicates: number,
 	/**  Orphan catalog rows removed before import (paper folder gone from disk). */
 	pruned: number,
+	/**  Supplement PDFs written to `papers/<id>/attachments/`. */
+	attachmentsAdded: number,
+	/**  Zotero highlights written into `marks/annotations.json`. */
+	annotationsAdded: number,
+	/**  Highlights an earlier build put on the wrong PDF, moved onto theirs. */
+	annotationsMoved: number,
+	/**  Attachments and annotations that produced no file, with the reason. */
+	attachmentSkips: ZoteroPdfSkip[],
+	/**  Papers whose main PDF is not the one the rules would choose. */
+	mainWarnings: ZoteroMainWarning[],
 	paths: string[],
 	/**
 	 *  Per-item failures. `message` is the Host error text; `title` / `doi` let
@@ -12159,6 +12182,16 @@ export type ZoteroMigrateResult_Serialize = {
 	mergedDuplicates: number,
 	/**  Orphan catalog rows removed before import (paper folder gone from disk). */
 	pruned: number,
+	/**  Supplement PDFs written to `papers/<id>/attachments/`. */
+	attachmentsAdded: number,
+	/**  Zotero highlights written into `marks/annotations.json`. */
+	annotationsAdded: number,
+	/**  Highlights an earlier build put on the wrong PDF, moved onto theirs. */
+	annotationsMoved: number,
+	/**  Attachments and annotations that produced no file, with the reason. */
+	attachmentSkips: ZoteroPdfSkip[],
+	/**  Papers whose main PDF is not the one the rules would choose. */
+	mainWarnings: ZoteroMainWarning[],
 	paths: string[],
 	/**
 	 *  Per-item failures. `message` is the Host error text; `title` / `doi` let
@@ -12167,6 +12200,45 @@ export type ZoteroMigrateResult_Serialize = {
 	 */
 	failures: ZoteroMigrateFailure_Serialize[],
 };
+
+/**
+ *  One attachment that produced no new file, named well enough to find it in
+ *  Zotero again.
+ */
+export type ZoteroPdfSkip = {
+	itemId: number,
+	attachmentKey: string,
+	fileName: string,
+	reason: ZoteroPdfSkipReason,
+};
+
+/**  Why one attachment contributed no new file. */
+export type ZoteroPdfSkipReason =
+/**  The file Zotero points at is gone (moved library, stale `D:\` path). */
+"missing" |
+/**  Zotero's linked-attachment base directory is not readable from here. */
+"unsupportedPath" |
+/**  Byte-identical to a PDF this paper already has; both keys route to it. */
+"duplicate" |
+/**  Deleted in Agentero (by key, or by content under a new key). */
+"locallyRemoved" |
+/**  Copying is off for this run, so nothing was written. */
+"copyDisabled" |
+/**  The vault file changed since import; Zotero never overwrites it. */
+"locallyChanged" |
+/**  Zotero's copy changed since import; the vault copy stays as it is. */
+"sourceChanged" | "copyFailed" |
+/**  The paper was linked by title alone, so its PDFs are left alone. */
+"titleMatchOnly" |
+/**
+ *  No local PDF for this attachment, so its marks stay unimported rather
+ *  than landing on a sibling PDF.
+ */
+"pdfUnavailable" |
+/**  The stored mark differs from what the import produced: a local edit. */
+"annotationEdited" |
+/**  Whether the stored mark was edited here cannot be established. */
+"annotationUnverified";
 
 export type ZoteroScan = ZoteroScan_Serialize | ZoteroScan_Deserialize;
 
@@ -12203,6 +12275,7 @@ export type ZoteroSyncArgs_Deserialize = {
 	pullMetadata?: boolean,
 	pullNotes?: boolean,
 	pullAnnotations?: boolean,
+	pullAttachments?: boolean,
 	pushNotes?: boolean,
 	/**
 	 *  Ignore watermarks and re-push every linked paper's NOTES.md (used to
@@ -12217,6 +12290,7 @@ export type ZoteroSyncArgs_Serialize = {
 	pullMetadata: boolean,
 	pullNotes: boolean,
 	pullAnnotations: boolean,
+	pullAttachments: boolean,
 	pushNotes: boolean,
 	/**
 	 *  Ignore watermarks and re-push every linked paper's NOTES.md (used to
@@ -12230,7 +12304,13 @@ export type ZoteroSyncResult = {
 	unlinked: number,
 	metadataFilled: number,
 	notesPulled: number,
+	/**  Papers with new annotations, not the individual mark count. */
 	annotationsPulled: number,
+	attachmentsAdded: number,
+	annotationsAdded: number,
+	annotationsMoved: number,
+	attachmentSkips: ZoteroPdfSkip[],
+	mainWarnings: ZoteroMainWarning[],
 	notesPushed: number,
 	linkageBackfilled: number,
 	conflicts: SyncConflict[],

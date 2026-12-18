@@ -18,6 +18,7 @@ import {
 	Toggle,
 	useZoteroDirDetect,
 } from "@/components/dialogs/zotero-dialog-shared";
+import { ZoteroPdfReport } from "@/components/dialogs/zotero-pdf-report";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -450,6 +451,7 @@ export function ZoteroMigrateDialog({
 										})}
 									</li>
 								) : null}
+								<ZoteroPdfReport result={result} />
 								{result.failures.length > 0 ? (
 									<li className="text-destructive">
 										<Collapsible

@@ -15,6 +15,14 @@ pub mod commands;
 #[cfg(feature = "desktop")]
 pub mod db;
 #[cfg(feature = "desktop")]
+pub(crate) mod pdf_import;
+#[cfg(feature = "desktop")]
+pub(crate) mod pdf_ledger;
+#[cfg(feature = "desktop")]
+pub(crate) mod pdf_marks;
+#[cfg(feature = "desktop")]
+pub(crate) mod pdfs;
+#[cfg(feature = "desktop")]
 pub mod sync;
 
 #[cfg(feature = "desktop")]

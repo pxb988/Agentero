@@ -6,6 +6,10 @@
 //! id/citekey and field mapping match the magic-wand / file import exactly.
 //! Everything is local: no Translator is contacted.
 
+use super::pdf_import::{
+    import_item_pdfs, vault_scope, PdfImportOptions, ZoteroMainWarning, ZoteroPdfSkip,
+};
+use super::pdfs::ZoteroPdfAttachment;
 use super::ZOTERO_INTERNAL_TAG_PREFIX;
 use crate::core::error::AppError;
 use crate::features::paper::catalog::papers;
@@ -148,6 +152,16 @@ pub struct ZoteroMigrateResult {
     pub merged_duplicates: usize,
     /// Orphan catalog rows removed before import (paper folder gone from disk).
     pub pruned: usize,
+    /// Supplement PDFs written to `papers/<id>/attachments/`.
+    pub attachments_added: usize,
+    /// Zotero highlights written into `marks/annotations.json`.
+    pub annotations_added: usize,
+    /// Highlights an earlier build put on the wrong PDF, moved onto theirs.
+    pub annotations_moved: usize,
+    /// Attachments and annotations that produced no file, with the reason.
+    pub attachment_skips: Vec<ZoteroPdfSkip>,
+    /// Papers whose main PDF is not the one the rules would choose.
+    pub main_warnings: Vec<ZoteroMainWarning>,
     pub paths: Vec<String>,
     /// Per-item failures. `message` is the Host error text; `title` / `doi` let
     /// the UI (and the log) point at the exact Zotero entry instead of a bare
@@ -160,8 +174,11 @@ pub struct ZoteroMigrateResult {
 struct ReadItem {
     /// Zotero itemID (per-paper include filter + scan preview).
     item_id: i64,
+    /// Zotero item key, recorded with imported attachments.
+    item_key: Option<String>,
     json: Value,
-    pdfs: Vec<PathBuf>,
+    /// Every non-deleted PDF attachment, readable or not (`itemID` order).
+    attachments: Vec<ZoteroPdfAttachment>,
     /// Sanitized folder segments of the item's chosen Zotero collection (empty = unfiled).
     collection_path: Vec<String>,
     /// Raw Zotero collectionIDs this item belongs to (for the include filter).
@@ -183,7 +200,7 @@ pub fn scan_zotero(args: ZoteroScanArgs) -> Result<ZoteroScan, AppError> {
         standalone_notes,
         collections,
     } = read_all_items(&dir)?;
-    let with_pdf = read_items.iter().filter(|i| !i.pdfs.is_empty()).count();
+    let with_pdf = read_items.iter().filter(|i| has_readable_pdf(i)).count();
     let child_notes: usize = read_items.iter().map(|i| i.note_html.len()).sum();
     let mut items: Vec<ZoteroItemInfo> = read_items.iter().map(item_info).collect();
     for note in &standalone_notes {
@@ -200,13 +217,18 @@ pub fn scan_zotero(args: ZoteroScanArgs) -> Result<ZoteroScan, AppError> {
     })
 }
 
+/// Whether the item has at least one PDF attachment that exists on disk.
+fn has_readable_pdf(it: &ReadItem) -> bool {
+    it.attachments.iter().any(|a| a.path.is_some())
+}
+
 fn item_info(it: &ReadItem) -> ZoteroItemInfo {
     ZoteroItemInfo {
         id: it.item_id,
         title: it.json["title"].as_str().unwrap_or_default().to_string(),
         item_type: it.json["itemType"].as_str().unwrap_or_default().to_string(),
         year: parse_year(it.json.get("date").and_then(|v| v.as_str())),
-        has_pdf: !it.pdfs.is_empty(),
+        has_pdf: has_readable_pdf(it),
         notes: it.note_html.len(),
         collections: it.collection_ids.clone(),
     }
@@ -276,6 +298,7 @@ pub async fn migrate_zotero(
         .map(|v| v.iter().copied().collect());
 
     let flags = MigrateFlags {
+        scope: vault_scope(&vault),
         copy_pdfs: args.copy_pdfs,
         preserve_collections: args.preserve_collections,
         migrate_notes: args.migrate_notes,
@@ -375,7 +398,8 @@ pub async fn migrate_zotero(
         } else {
             item.collection_path.clone()
         };
-        match migrate_one(
+        // Bound first: the report borrow must end before the arms touch `out`.
+        let result = migrate_one(
             &vault,
             &parent_rel,
             &item,
@@ -383,9 +407,10 @@ pub async fn migrate_zotero(
             flags,
             &mut dedup,
             note_mode,
+            &mut out,
         )
-        .await
-        {
+        .await;
+        match result {
             Ok((MigrateOutcome::Imported { path, copied_pdf }, dup)) => {
                 out.imported += 1;
                 if dup {
@@ -478,6 +503,7 @@ enum MigrateOutcome {
 
 #[derive(Clone, Copy)]
 struct MigrateFlags {
+    scope: agentero_core::features::sync::snapshot::SyncScope,
     copy_pdfs: bool,
     preserve_collections: bool,
     migrate_notes: bool,
@@ -495,6 +521,7 @@ async fn migrate_one(
     flags: MigrateFlags,
     dedup: &mut Dedup,
     note_mode: NoteShellMode,
+    report: &mut ZoteroMigrateResult,
 ) -> Result<(MigrateOutcome, bool), AppError> {
     let mut meta = map_zotero_item_to_record(&item.json)?; // errors when the item has no title
     if meta.id.is_empty() {
@@ -525,81 +552,72 @@ async fn migrate_one(
         }
     }
 
-    if dedup.contains(&meta) {
-        // Paper already in the vault. When it sits outside its collection
-        // folder (e.g. a legacy flat import), move it into place so a
-        // re-migration converges onto the Zotero tree; then backfill missing
-        // notes/annotations into NOTES.md (idempotent by content). Never
-        // re-import or touch other content.
-        let mut path = dedup.existing_path(&meta);
+    let options = PdfImportOptions {
+        copy: flags.copy_pdfs,
+        scope: flags.scope,
+    };
+    let marks = if flags.migrate_annotations {
+        &item.annotations[..]
+    } else {
+        &[]
+    };
+    if let Some((mut path, trusted)) = dedup.find(item.item_id, &meta) {
         let mut relocated = false;
         if flags.preserve_collections && !coll_path.is_empty() {
-            if let Some(existing) = path.clone() {
-                if let Some(new_rel) = plan_relocation(&existing, &base_parent) {
-                    relocate_paper(vault, &existing, &new_rel)?;
-                    dedup.insert(&meta, &new_rel);
-                    path = Some(new_rel);
-                    relocated = true;
-                }
+            if let Some(new_rel) = plan_relocation(&path, &base_parent) {
+                relocate_paper(vault, &path, &new_rel)?;
+                dedup.relocate(&path, &new_rel);
+                path = new_rel;
+                relocated = true;
             }
         }
-        let mut backfilled = false;
-        if !blocks.is_empty() {
-            if let Some(p) = &path {
-                let notes_md = vault.join(p).join("NOTES.md");
-                if notes_md.is_file() && append_markdown_blocks(&notes_md, &blocks) {
-                    backfilled = true;
-                }
-            }
-        }
-        if flags.migrate_annotations {
-            if let Some(p) = &path {
-                let dir = vault.join(p);
-                let pdf = paper_pdf_file(&dir).or_else(|| item.pdfs.first().cloned());
-                if let Some(pdf) = pdf {
-                    persist_zotero_highlights(&dir, &pdf, &item.annotations);
-                }
-            }
-        }
+        let dir = vault.join(&path);
+        let notes_md = dir.join("NOTES.md");
+        let backfilled = !blocks.is_empty()
+            && notes_md.is_file()
+            && append_markdown_blocks(&notes_md, &blocks);
+        let outcome = import_item_pdfs(
+            &dir, item.item_key.as_deref(), &item.attachments, marks, trusted, options,
+        )?;
+        report.copied_pdfs += usize::from(outcome.main_added);
+        report.record_pdfs(&path, &meta.title, outcome);
         // Backfill the Zotero linkage on legacy rows (imported before the
         // sync columns existed) so later syncs match exactly. A row already
         // linked to a DIFFERENT Zotero item means this item is a duplicate
         // that got merged into the existing paper.
         let mut duplicate = false;
-        if let Some(p) = &path {
-            if let Ok(Some(mut rec)) = papers::get_by_path(vault, p) {
-                let mut changed = false;
-                // Existing papers may have been imported before full Zotero
-                // collection metadata existed. Merge this item's tags instead
-                // of replacing user-created tags, so a re-migration rebuilds
-                // the in-place virtual collection references.
-                for tag in &meta.tags {
-                    if !rec
-                        .tags
-                        .iter()
-                        .any(|existing| existing.name.eq_ignore_ascii_case(&tag.name))
-                    {
-                        rec.tags.push(tag.clone());
-                        changed = true;
-                    }
+        if let Ok(Some(mut rec)) = papers::get_by_path(vault, &path) {
+            let mut changed = false;
+            // Existing papers may have been imported before full Zotero
+            // collection metadata existed. Merge this item's tags instead
+            // of replacing user-created tags, so a re-migration rebuilds
+            // the in-place virtual collection references.
+            for tag in &meta.tags {
+                if !rec
+                    .tags
+                    .iter()
+                    .any(|existing| existing.name.eq_ignore_ascii_case(&tag.name))
+                {
+                    rec.tags.push(tag.clone());
+                    changed = true;
                 }
-                match rec.zotero_item_id {
-                    None => {
-                        rec.zotero_item_id = Some(item.item_id);
-                        changed = true;
-                    }
-                    Some(zid) if zid != item.item_id => duplicate = true,
-                    _ => {}
+            }
+            match rec.zotero_item_id {
+                None if trusted => {
+                    rec.zotero_item_id = Some(item.item_id);
+                    changed = true;
                 }
-                if changed {
-                    let _ = papers::upsert_paper(vault, &rec);
-                }
+                Some(zid) if zid != item.item_id => duplicate = true,
+                _ => {}
+            }
+            if changed {
+                let _ = papers::upsert_paper(vault, &rec);
             }
         }
         if relocated {
             return Ok((
                 MigrateOutcome::Relocated {
-                    path: path.unwrap_or_default(),
+                    path,
                     backfilled,
                 },
                 duplicate,
@@ -608,7 +626,7 @@ async fn migrate_one(
         if backfilled {
             return Ok((
                 MigrateOutcome::NotesBackfilled {
-                    path: path.unwrap_or_default(),
+                    path,
                 },
                 duplicate,
             ));
@@ -627,28 +645,15 @@ async fn migrate_one(
     record.zotero_item_id = Some(item.item_id);
     record.zotero_last_synced = Some(crate::core::time::now_rfc3339_millis());
     papers::upsert_paper(vault, &record)?;
-    dedup.insert(&meta, &path_rel);
+    dedup.insert(&record, &path_rel);
 
-    let mut copied = false;
-    if flags.copy_pdfs {
-        if let Some(src) = item.pdfs.first() {
-            let dest = paper_dir.join(pdf_dest_name(&meta.id));
-            if fs::copy(src, &dest).is_ok() {
-                copied = true;
-                crate::features::paper::import::code_repo::fill_code_repo_from_pdf(
-                    vault, &path_rel,
-                )
-                .await;
-            }
-        }
-    }
-    if flags.migrate_annotations {
-        // Measure the file the viewer opens. Without a copied PDF, the Zotero
-        // attachment still has the page geometry the highlight rects belong to.
-        let pdf = paper_pdf_file(&paper_dir).or_else(|| item.pdfs.first().cloned());
-        if let Some(pdf) = pdf {
-            persist_zotero_highlights(&paper_dir, &pdf, &item.annotations);
-        }
+    let pdf_import = import_item_pdfs(
+        &paper_dir, item.item_key.as_deref(), &item.attachments, marks, true, options,
+    )?;
+    let copied = pdf_import.main_added;
+    report.record_pdfs(&path_rel, &meta.title, pdf_import);
+    if copied {
+        crate::features::paper::import::code_repo::fill_code_repo_from_pdf(vault, &path_rel).await;
     }
 
     Ok((
@@ -660,8 +665,23 @@ async fn migrate_one(
     ))
 }
 
-/// Build a per-item failure record and write it to the Host log, so a failed
-/// migration can be diagnosed from `agentero.log` instead of a bare count.
+impl ZoteroMigrateResult {
+    fn record_pdfs(&mut self, path: &str, title: &str, outcome: super::pdf_import::PdfImportOutcome) {
+        self.attachments_added += outcome.attachments_added;
+        self.attachment_skips.extend(outcome.skips);
+        self.annotations_added += outcome.annotations_added;
+        self.annotations_moved += outcome.annotations_moved;
+        if let Some((current_file, suggested_file)) = outcome.main_warning {
+            self.main_warnings.push(ZoteroMainWarning {
+                paper_path: path.to_owned(),
+                title: title.to_owned(),
+                current_file,
+                suggested_file,
+            });
+        }
+    }
+}
+
 fn failure_for_item(item: &ReadItem, message: String) -> ZoteroMigrateFailure {
     let title = item
         .json
@@ -774,6 +794,7 @@ fn note_blocks(item: &ReadItem, migrate_notes: bool) -> Vec<String> {
 /// Maps each key to the existing paper's vault-relative path (for note backfill).
 #[derive(Default)]
 struct Dedup {
+    zotero: HashMap<i64, String>,
     arxiv: HashMap<String, String>,
     doi: HashMap<String, String>,
     title: HashMap<String, String>,
@@ -783,46 +804,51 @@ impl Dedup {
     fn from_catalog(vault: &Path) -> Self {
         let mut d = Dedup::default();
         for r in papers::list_all(vault).unwrap_or_default() {
-            if let Some(a) = r.arxiv_id.as_deref().filter(|s| !s.is_empty()) {
-                d.arxiv.insert(a.to_lowercase(), r.path.clone());
-            }
-            if let Some(x) = r.doi.as_deref().filter(|s| !s.is_empty()) {
-                d.doi.insert(x.to_lowercase(), r.path.clone());
-            }
-            let t = title_match_key(&r.title);
-            if !t.is_empty() {
-                d.title.insert(t, r.path.clone());
-            }
+            d.insert(&r, &r.path);
         }
         d
     }
 
-    fn contains(&self, meta: &papers::PaperRecord) -> bool {
-        self.existing_path(meta).is_some()
-    }
-
-    /// Vault-relative path of the already-present paper matching `meta`, if any.
-    fn existing_path(&self, meta: &papers::PaperRecord) -> Option<String> {
+    /// Return the path and whether a stable identifier, not just a title, matched.
+    fn find(&self, item_id: i64, meta: &papers::PaperRecord) -> Option<(String, bool)> {
+        if let Some(path) = self.zotero.get(&item_id) {
+            return Some((path.clone(), true));
+        }
         if let Some(a) = meta.arxiv_id.as_deref().filter(|s| !s.is_empty()) {
             if let Some(p) = self.arxiv.get(&a.to_lowercase()) {
-                return Some(p.clone());
+                return Some((p.clone(), true));
             }
         }
         if let Some(x) = meta.doi.as_deref().filter(|s| !s.is_empty()) {
             if let Some(p) = self.doi.get(&x.to_lowercase()) {
-                return Some(p.clone());
+                return Some((p.clone(), true));
             }
         }
         let t = title_match_key(&meta.title);
         if !t.is_empty() {
             if let Some(p) = self.title.get(&t) {
-                return Some(p.clone());
+                return Some((p.clone(), false));
             }
         }
         None
     }
 
+    fn relocate(&mut self, old: &str, new: &str) {
+        for path in self.zotero.values_mut()
+            .chain(self.arxiv.values_mut())
+            .chain(self.doi.values_mut())
+            .chain(self.title.values_mut())
+        {
+            if path == old {
+                *path = new.to_owned();
+            }
+        }
+    }
+
     fn insert(&mut self, meta: &papers::PaperRecord, path: &str) {
+        if let Some(id) = meta.zotero_item_id {
+            self.zotero.insert(id, path.to_string());
+        }
         if let Some(a) = meta.arxiv_id.as_deref().filter(|s| !s.is_empty()) {
             self.arxiv.insert(a.to_lowercase(), path.to_string());
         }
@@ -850,7 +876,7 @@ pub(crate) fn title_match_key(title: &str) -> String {
 }
 
 /// PDF destination filename inside the paper folder (matches the download path).
-fn pdf_dest_name(id: &str) -> String {
+pub(super) fn pdf_dest_name(id: &str) -> String {
     let base = id
         .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")
         .trim()
@@ -910,10 +936,15 @@ pub(crate) fn copy_zotero_sqlite(zotero_dir: &Path) -> Result<(Connection, PathB
             "zotero.sqlite not found in the selected folder",
         ));
     }
+    // `now_nanos()` is only microsecond-accurate on macOS, so two concurrent
+    // copies in one process could land in the same directory and truncate each
+    // other's snapshot. A per-process counter makes the name unique.
+    static SNAPSHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp_dir = std::env::temp_dir().join(format!(
-        "motif-zotero-{}-{}",
+        "motif-zotero-{}-{}-{}",
         std::process::id(),
-        now_nanos()
+        now_nanos(),
+        SNAPSHOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     fs::create_dir_all(&tmp_dir)?;
     let tmp_db = tmp_dir.join("zotero.sqlite");
@@ -948,30 +979,40 @@ pub(crate) struct SyncNote {
 #[derive(Debug)]
 pub(crate) struct SyncItem {
     pub item_id: i64,
+    /// Zotero item key, recorded with imported attachments.
+    pub item_key: Option<String>,
     /// Assembled Zotero-API-JSON (feeds `map_zotero_item_to_record`, same as migration).
     pub json: Value,
     pub notes: Vec<SyncNote>,
+    pub attachments: Vec<ZoteroPdfAttachment>,
     /// PDF highlights / underlines to write into `marks/annotations.json`.
     pub annotations: Vec<ZoteroPdfMark>,
 }
 
 /// Read regular items with the subset bidirectional sync needs. Reuses the
 /// migration field/creator/tag assembly so mapping stays identical.
-pub(crate) fn read_sync_items(conn: &Connection) -> Result<Vec<SyncItem>, AppError> {
+pub(crate) fn read_sync_items(
+    conn: &Connection,
+    zotero_dir: &Path,
+) -> Result<Vec<SyncItem>, AppError> {
     let mut stmt = conn.prepare(
-        "SELECT i.itemID, it.typeName
+        "SELECT i.itemID, it.typeName, i.key
          FROM items i
          JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
          WHERE it.typeName NOT IN ('attachment', 'note', 'annotation', 'computerProgram')
            AND i.itemID NOT IN (SELECT itemID FROM deletedItems)",
     )?;
     let rows = stmt.query_map(params![], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ))
     })?;
 
     let mut out = Vec::new();
     for row in rows {
-        let (item_id, type_name) = row?;
+        let (item_id, type_name, item_key) = row?;
         let fields = read_fields(conn, item_id)?;
         if !fields.contains_key("title") {
             continue;
@@ -980,8 +1021,10 @@ pub(crate) fn read_sync_items(conn: &Connection) -> Result<Vec<SyncItem>, AppErr
         let tags = read_tags(conn, item_id)?;
         out.push(SyncItem {
             item_id,
+            item_key,
             json: assemble_json(&type_name, fields, creators, &tags),
             notes: read_sync_notes(conn, item_id)?,
+            attachments: read_pdf_attachments(conn, zotero_dir, item_id)?,
             annotations: read_annotations(conn, item_id)?,
         });
     }
@@ -1021,21 +1064,25 @@ fn read_sync_notes(conn: &Connection, parent_item_id: i64) -> Result<Vec<SyncNot
 fn read_items_conn(conn: &Connection, zotero_dir: &Path) -> Result<ZoteroRead, AppError> {
     let collections = read_collections(conn)?;
     let mut stmt = conn.prepare(
-        "SELECT i.itemID, it.typeName
+        "SELECT i.itemID, it.typeName, i.key
          FROM items i
          JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
          WHERE it.typeName NOT IN ('attachment', 'note', 'annotation', 'computerProgram')
            AND i.itemID NOT IN (SELECT itemID FROM deletedItems)",
     )?;
     let rows = stmt.query_map(params![], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ))
     })?;
 
     let mut out = Vec::new();
     let mut coll_counts: HashMap<i64, usize> = HashMap::new();
     let mut unfiled = 0usize;
     for row in rows {
-        let (item_id, type_name) = row?;
+        let (item_id, type_name, item_key) = row?;
         let fields = read_fields(conn, item_id)?;
         // Items without a title (standalone attachments/notes already excluded)
         // cannot be mapped — skip them quietly.
@@ -1069,13 +1116,14 @@ fn read_items_conn(conn: &Connection, zotero_dir: &Path) -> Result<ZoteroRead, A
             }
         }
         let collection_path = chosen_collection_path(&collections, &coll_ids);
-        let pdfs = read_pdf_attachments(conn, zotero_dir, item_id)?;
+        let attachments = read_pdf_attachments(conn, zotero_dir, item_id)?;
         let note_html = read_notes(conn, item_id)?;
         let annotations = read_annotations(conn, item_id)?;
         out.push(ReadItem {
             item_id,
+            item_key,
             json: assemble_json(&type_name, fields, creators, &tags),
-            pdfs,
+            attachments,
             collection_path,
             collection_ids: coll_ids,
             note_html,
@@ -1703,6 +1751,9 @@ pub(crate) struct ZoteroPdfMark {
     /// 0-based page from `position.pageIndex`.
     pub page_index: Option<u32>,
     pub rects: Vec<[f32; 4]>,
+    /// Zotero key of the attachment this annotation was made on. `None` on
+    /// libraries whose schema predates attachment keys.
+    pub attachment_key: Option<String>,
 }
 
 /// PDF annotations hanging off this item's attachments.
@@ -1714,29 +1765,49 @@ fn read_annotations(
     parent_item_id: i64,
 ) -> Result<Vec<ZoteroPdfMark>, AppError> {
     const WITH_POSITION: &str =
-        "SELECT a.itemID, a.text, a.comment, a.pageLabel, a.type, a.color, a.position, ai.key
+        "SELECT a.itemID, a.text, a.comment, a.pageLabel, a.type, a.color, a.position, ai.key, atti.key
          FROM itemAnnotations a
          JOIN itemAttachments att ON a.parentItemID = att.itemID
          LEFT JOIN items ai ON a.itemID = ai.itemID
+         LEFT JOIN items atti ON att.itemID = atti.itemID
          WHERE att.parentItemID = ?1
+           AND att.contentType = 'application/pdf'
+           AND att.itemID NOT IN (SELECT itemID FROM deletedItems)
            AND a.itemID NOT IN (SELECT itemID FROM deletedItems)
          ORDER BY att.itemID, a.sortIndex";
     const WITH_TYPE: &str =
-        "SELECT a.itemID, a.text, a.comment, a.pageLabel, a.type, a.color, NULL, ai.key
+        "SELECT a.itemID, a.text, a.comment, a.pageLabel, a.type, a.color, NULL, ai.key, atti.key
          FROM itemAnnotations a
          JOIN itemAttachments att ON a.parentItemID = att.itemID
          LEFT JOIN items ai ON a.itemID = ai.itemID
+         LEFT JOIN items atti ON att.itemID = atti.itemID
          WHERE att.parentItemID = ?1
+           AND att.contentType = 'application/pdf'
+           AND att.itemID NOT IN (SELECT itemID FROM deletedItems)
            AND a.itemID NOT IN (SELECT itemID FROM deletedItems)
          ORDER BY att.itemID, a.sortIndex";
+    // Pre-6 libraries have neither attachment keys nor `contentType`; those
+    // marks keep the old behaviour of belonging to the paper's main PDF.
     const TEXT_ONLY: &str =
-        "SELECT a.itemID, a.text, a.comment, a.pageLabel, NULL, NULL, NULL, NULL
+        "SELECT a.itemID, a.text, a.comment, a.pageLabel, NULL, NULL, NULL, NULL, NULL
          FROM itemAnnotations a
          JOIN itemAttachments att ON a.parentItemID = att.itemID
          WHERE att.parentItemID = ?1
+           AND att.itemID NOT IN (SELECT itemID FROM deletedItems)
            AND a.itemID NOT IN (SELECT itemID FROM deletedItems)
          ORDER BY att.itemID, a.sortIndex";
-    for sql in [WITH_POSITION, WITH_TYPE, TEXT_ONLY] {
+    const TEXT_WITH_ATTACHMENT: &str =
+        "SELECT a.itemID, a.text, a.comment, a.pageLabel, NULL, NULL, NULL, ai.key, atti.key
+         FROM itemAnnotations a
+         JOIN itemAttachments att ON a.parentItemID = att.itemID
+         LEFT JOIN items ai ON a.itemID = ai.itemID
+         LEFT JOIN items atti ON att.itemID = atti.itemID
+         WHERE att.parentItemID = ?1
+           AND att.contentType = 'application/pdf'
+           AND att.itemID NOT IN (SELECT itemID FROM deletedItems)
+           AND a.itemID NOT IN (SELECT itemID FROM deletedItems)
+         ORDER BY att.itemID, a.sortIndex";
+    for sql in [WITH_POSITION, WITH_TYPE, TEXT_WITH_ATTACHMENT, TEXT_ONLY] {
         if let Some(rows) = query_annotation_rows(conn, parent_item_id, sql)? {
             return Ok(rows);
         }
@@ -1765,11 +1836,12 @@ fn query_annotation_rows(
             r.get::<_, Option<String>>(5)?,
             r.get::<_, Option<String>>(6)?,
             r.get::<_, Option<String>>(7)?,
+            r.get::<_, Option<String>>(8)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in mapped {
-        let (item_id, text, comment, page_label, kind, color, position, key) = row?;
+        let (item_id, text, comment, page_label, kind, color, position, key, attachment_key) = row?;
         let text = text.unwrap_or_default();
         let comment = comment.unwrap_or_default();
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1804,6 +1876,11 @@ fn query_annotation_rows(
                 .map(str::to_string),
             page_index,
             rects,
+            attachment_key: attachment_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
         });
     }
     Ok(Some(out))
@@ -1882,82 +1959,11 @@ fn path_bbox(paths: Option<&Value>) -> Option<[f32; 4]> {
     }
 }
 
-pub(crate) fn paper_pdf_file(paper_dir: &Path) -> Option<PathBuf> {
-    let name = paper_dir.file_name()?.to_owned();
-    let mut named = paper_dir.join(name);
-    named.set_extension("pdf");
-    if named.is_file() {
-        return Some(named);
-    }
-    let entries = fs::read_dir(paper_dir).ok()?;
-    let mut found = None;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("pdf") || !path.is_file() {
-            continue;
-        }
-        if found.is_some() {
-            return None;
-        }
-        found = Some(path);
-    }
-    found
-}
-
-/// Write highlights the viewer can paint. Re-runs skip ids already present.
-/// A missing or unreadable PDF leaves the paper's notes untouched.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-pub(crate) fn persist_zotero_highlights(
-    paper_dir: &Path,
-    pdf_path: &Path,
+pub(crate) fn zotero_highlight_items(
+    pdf: &[u8],
     marks: &[ZoteroPdfMark],
-) -> usize {
-    if marks.is_empty() {
-        return 0;
-    }
-    let pdf = match fs::read(pdf_path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            log::warn!(
-                "zotero highlights: cannot read {}: {err}",
-                pdf_path.display()
-            );
-            return 0;
-        }
-    };
-    match zotero_highlight_items(&pdf, marks) {
-        Ok(items) => {
-            match agentero_core::features::pdf_locate::annotations::append(paper_dir, items) {
-                Ok(added) => added,
-                Err(err) => {
-                    log::warn!("zotero highlights: write annotations.json: {err}");
-                    0
-                }
-            }
-        }
-        Err(err) => {
-            log::warn!("zotero highlights: {err}");
-            0
-        }
-    }
-}
-
-// PDF geometry mapping depends on desktop PDFium. Keep metadata and note
-// migration available on mobile without linking the desktop locator.
-#[cfg(any(target_os = "ios", target_os = "android"))]
-pub(crate) fn persist_zotero_highlights(
-    _paper_dir: &Path,
-    _pdf_path: &Path,
-    marks: &[ZoteroPdfMark],
-) -> usize {
-    if !marks.is_empty() {
-        log::warn!("zotero highlights: PDF annotation import requires the desktop app");
-    }
-    0
-}
-
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
-fn zotero_highlight_items(pdf: &[u8], marks: &[ZoteroPdfMark]) -> Result<Vec<Value>, AppError> {
+) -> Result<Vec<Value>, AppError> {
     use agentero_core::features::pdf_locate::annotations::{now_iso, text_markup_item};
     use agentero_core::features::pdf_locate::{map_pdf_user_rects, PdfUserRects};
 
@@ -2097,35 +2103,85 @@ fn read_notes(conn: &Connection, parent_item_id: i64) -> Result<Vec<String>, App
     Ok(out)
 }
 
+/// Every non-deleted PDF attachment of `parent_item_id`, in `itemID` order.
+///
+/// Unreadable attachments are kept (with `path: None`) so the import report can
+/// name them instead of silently dropping a supplement the user expects.
 fn read_pdf_attachments(
     conn: &Connection,
     zotero_dir: &Path,
     parent_item_id: i64,
-) -> Result<Vec<PathBuf>, AppError> {
-    let mut stmt = conn.prepare(
-        "SELECT ia.linkMode, ia.path, ai.key
+) -> Result<Vec<ZoteroPdfAttachment>, AppError> {
+    /// Libraries from before PDF annotations have no `itemAnnotations` table.
+    const WITH_COUNTS: &str = "SELECT ia.itemID, ai.key, ia.linkMode, ia.path,
+                (SELECT v.value FROM itemData d
+                   JOIN itemDataValues v ON d.valueID = v.valueID
+                   JOIN fields f ON d.fieldID = f.fieldID
+                  WHERE d.itemID = ia.itemID AND f.fieldName = 'title'),
+                (SELECT COUNT(*) FROM itemAnnotations a
+                  WHERE a.parentItemID = ia.itemID
+                    AND a.itemID NOT IN (SELECT itemID FROM deletedItems))
          FROM itemAttachments ia
          JOIN items ai ON ia.itemID = ai.itemID
          WHERE ia.parentItemID = ?1
            AND ia.contentType = 'application/pdf'
-           AND ia.itemID NOT IN (SELECT itemID FROM deletedItems)",
-    )?;
+           AND ia.itemID NOT IN (SELECT itemID FROM deletedItems)
+         ORDER BY ia.itemID";
+    const WITHOUT_COUNTS: &str = "SELECT ia.itemID, ai.key, ia.linkMode, ia.path,
+                (SELECT v.value FROM itemData d
+                   JOIN itemDataValues v ON d.valueID = v.valueID
+                   JOIN fields f ON d.fieldID = f.fieldID
+                  WHERE d.itemID = ia.itemID AND f.fieldName = 'title'),
+                0
+         FROM itemAttachments ia
+         JOIN items ai ON ia.itemID = ai.itemID
+         WHERE ia.parentItemID = ?1
+           AND ia.contentType = 'application/pdf'
+           AND ia.itemID NOT IN (SELECT itemID FROM deletedItems)
+         ORDER BY ia.itemID";
+
+    let mut stmt = match conn.prepare(WITH_COUNTS) {
+        Ok(stmt) => stmt,
+        Err(_) => conn.prepare(WITHOUT_COUNTS)?,
+    };
     let rows = stmt.query_map(params![parent_item_id], |r| {
         Ok((
-            r.get::<_, Option<i64>>(0)?,
-            r.get::<_, Option<String>>(1)?,
-            r.get::<_, String>(2)?,
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<i64>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, i64>(5)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (link_mode, path, att_key) = row?;
-        let Some(path) = path else { continue };
-        if let Some(p) = resolve_attachment(zotero_dir, &att_key, link_mode.unwrap_or(0), &path) {
-            out.push(p);
-        }
+        let (item_id, key, link_mode, path, title, annotations) = row?;
+        let path = path.unwrap_or_default();
+        let path = path.trim().to_string();
+        out.push(ZoteroPdfAttachment {
+            item_id,
+            key: key.clone(),
+            title: title.unwrap_or_default(),
+            file_name: attachment_file_name(&path),
+            path: resolve_attachment(zotero_dir, &key, link_mode.unwrap_or(0), &path),
+            unsupported_path: path.starts_with("attachments:"),
+            annotation_count: annotations.max(0) as usize,
+        });
     }
     Ok(out)
+}
+
+/// Last path segment of a stored attachment path, for naming the vault copy.
+/// Zotero stores `storage:name.pdf`, POSIX paths, and legacy Windows paths
+/// (`D:\Zotero\…\name.pdf`) that this platform's `Path` would not split.
+fn attachment_file_name(path: &str) -> String {
+    let raw = path.strip_prefix("storage:").unwrap_or(path);
+    raw.rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .to_string()
 }
 
 /// Resolve a Zotero attachment `path` to a real PDF file on disk.
@@ -2140,6 +2196,11 @@ fn resolve_attachment(
 ) -> Option<PathBuf> {
     let path = path.trim();
     if let Some(name) = path.strip_prefix("storage:") {
+        if ![name, att_key].iter().all(|s| {
+            Path::new(s).file_name().and_then(|v| v.to_str()) == Some(*s)
+        }) {
+            return None;
+        }
         let p = zotero_dir.join("storage").join(att_key).join(name);
         return p.is_file().then_some(p);
     }
@@ -2157,6 +2218,18 @@ fn assemble_json(
     tags: &[String],
 ) -> Value {
     let mut obj = fields;
+    // The shared Translator mapper treats both fields as arXiv IDs. Local
+    // libraries also store arbitrary shelf labels here; never link on those.
+    for field in ["archiveID", "archiveLocation"] {
+        if let Some(value) = obj.remove(field) {
+            if let Some(id) = value
+                .as_str()
+                .and_then(agentero_core::features::scholar_api::identifiers::extract_arxiv_id)
+            {
+                obj.insert(field.into(), Value::String(id));
+            }
+        }
+    }
     obj.insert("itemType".into(), Value::String(type_name.to_string()));
     obj.insert("creators".into(), Value::Array(creators));
     obj.insert(
@@ -2176,6 +2249,8 @@ fn now_nanos() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::pdf_import::ZoteroPdfSkipReason;
+    use super::super::pdf_marks::persist_routed_highlights;
 
     /// Minimal Zotero schema + rows for read tests.
     const SEED_SQL: &str = "CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);
@@ -2245,7 +2320,57 @@ mod tests {
         assert_eq!(it.json["creators"][0]["lastName"], "Vaswani");
         assert_eq!(it.json["tags"][0]["tag"], "nlp");
         // storage dir does not exist → attachment resolves to nothing
-        assert!(it.pdfs.is_empty());
+        assert!(!has_readable_pdf(it), "storage dir does not exist");
+    }
+
+    #[test]
+    fn reads_every_pdf_attachment_with_identity_and_annotation_counts() {
+        let conn = seed_db();
+        conn.execute_batch(
+            // 14: appendix, titled; 15: linked base dir (unsupported); 16: EPUB
+            // (not a PDF); 17: trashed. Inserted out of order on purpose.
+            "INSERT INTO items VALUES (17,2,'GGGG7777'),(15,2,'EEEE5555'),(14,2,'DDDD4444'),(16,2,'FFFF6666');
+             INSERT INTO itemAttachments VALUES
+                (17,10,0,'application/pdf','storage:trashed.pdf'),
+                (15,10,2,'application/pdf','attachments:linked/base.pdf'),
+                (14,10,2,'application/pdf','/zotero/He 等_appendix.pdf'),
+                (16,10,0,'application/epub+zip','storage:book.epub');
+             INSERT INTO deletedItems VALUES (17);
+             INSERT INTO itemDataValues VALUES (140,'Appendix_He 等 2026');
+             INSERT INTO itemData VALUES (14,1,140);
+             INSERT INTO itemAnnotations VALUES (18,14,1,'Appendix note','','#ffd400','2','00009',NULL);
+             INSERT INTO items VALUES (18,4,'HLKEY002');",
+        )
+        .unwrap();
+
+        let atts = read_pdf_attachments(&conn, Path::new("/nonexistent-zotero"), 10).unwrap();
+        let ids: Vec<i64> = atts.iter().map(|a| a.item_id).collect();
+        assert_eq!(ids, vec![11, 14, 15], "itemID order; EPUB and trashed excluded");
+
+        assert_eq!(atts[0].key, "BBBB2222");
+        assert_eq!(atts[0].file_name, "paper.pdf", "storage: prefix stripped");
+        assert_eq!(atts[0].annotation_count, 1);
+        assert!(!atts[0].unsupported_path);
+
+        assert_eq!(atts[1].title, "Appendix_He 等 2026");
+        assert_eq!(atts[1].file_name, "He 等_appendix.pdf");
+        assert_eq!(atts[1].annotation_count, 1);
+
+        assert!(atts[2].unsupported_path, "linked base dir cannot be resolved");
+        assert!(
+            atts.iter().all(|a| a.path.is_none()),
+            "no file exists under the fake Zotero dir, but the rows are kept"
+        );
+    }
+
+    #[test]
+    fn attachment_file_name_handles_legacy_windows_paths() {
+        assert_eq!(
+            attachment_file_name("D:\\Zotero\\storage\\发展经济学\\曹春方 等 - 2026.pdf"),
+            "曹春方 等 - 2026.pdf"
+        );
+        assert_eq!(attachment_file_name("storage:paper 2.pdf"), "paper 2.pdf");
+        assert_eq!(attachment_file_name("/x/y/z.pdf"), "z.pdf");
     }
 
     #[test]
@@ -2642,9 +2767,19 @@ mod tests {
             page_label: Some("1".into()),
             page_index: Some(0),
             rects: vec![[20.0, 50.0, 80.0, 70.0]],
+            attachment_key: Some("BBBB2222".into()),
         }];
-        assert_eq!(persist_zotero_highlights(&dir, &pdf, &marks), 1);
-        assert_eq!(persist_zotero_highlights(&dir, &pdf, &marks), 0);
+        let routes = HashMap::from([(
+            "BBBB2222".into(),
+            super::super::pdf_import::MarkRoute {
+                pdf: pdf.clone(),
+                source_pdf_key: "main".into(),
+                previous_paths: Vec::new(),
+            },
+        )]);
+        let persist = || persist_routed_highlights(&dir, &routes, &marks, Some(&pdf)).unwrap();
+        assert_eq!(persist().added, 1);
+        assert_eq!(persist().added, 0);
         let raw = fs::read_to_string(dir.join("marks").join("annotations.json")).unwrap();
         assert!(raw.contains("\"type\": 9"), "{raw}");
         assert!(raw.contains("zotero-HLKEY001"), "{raw}");
@@ -2736,15 +2871,355 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[tokio::test]
+    async fn migrate_imports_supplements_and_routes_their_annotations() {
+        let base = std::env::temp_dir().join(format!("motif-zmig-supp-{}", now_nanos()));
+        let vault = base.join("vault");
+        let zdir = base.join("zotero");
+        let storage = zdir.join("storage").join("BBBB2222");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&storage).unwrap();
+        // Main PDF is 200×100; the appendix is 200×400, so a mark placed with
+        // the wrong page height lands at a visibly different y.
+        fs::write(storage.join("paper.pdf"), one_page_pdf_sized(200, 100)).unwrap();
+        let appendix = zdir.join("Online Appendix.pdf");
+        fs::write(&appendix, one_page_pdf_sized(200, 400)).unwrap();
+        {
+            let conn = Connection::open(zdir.join("zotero.sqlite")).unwrap();
+            conn.execute_batch(SEED_SQL).unwrap();
+            // The seeded PDFs are one page each; put the main mark on page 0.
+            conn.execute(
+                "UPDATE itemAnnotations SET position = ?1 WHERE itemID = 13",
+                params![r#"{"pageIndex":0,"rects":[[20,50,80,70]]}"#],
+            )
+            .unwrap();
+            conn.execute_batch(&format!(
+                "INSERT INTO items VALUES (14,2,'DDDD4444'),(19,4,'HLKEY009');
+                 INSERT INTO itemAttachments VALUES (14,10,2,'application/pdf','{}');
+                 INSERT INTO itemDataValues VALUES (140,'Online Appendix');
+                 INSERT INTO itemData VALUES (14,1,140);
+                 INSERT INTO itemAnnotations VALUES
+                    (19,14,1,'Appendix passage','appendix comment','#5fb236','1','00002',
+                     '{{\"pageIndex\":0,\"rects\":[[20,50,80,70]]}}');",
+                appendix.display()
+            ))
+            .unwrap();
+        }
+
+        let args = || ZoteroMigrateArgs {
+            vault_path: vault.to_string_lossy().to_string(),
+            zotero_dir: zdir.to_string_lossy().to_string(),
+            parent_dir: Some("papers".into()),
+            copy_pdfs: true,
+            preserve_collections: false,
+            include_collections: None,
+            include_items: None,
+            prefer_collection: None,
+            migrate_notes: false,
+            migrate_annotations: true,
+        };
+        let out = migrate_zotero(args(), |_c, _t, _p| {}, None, NoteShellMode::Standard)
+            .await
+            .unwrap();
+        assert_eq!(out.imported, 1);
+        assert_eq!(out.copied_pdfs, 1, "one main PDF");
+        assert_eq!(out.attachments_added, 1, "the appendix is kept");
+        assert_eq!(out.annotations_added, 2);
+        assert!(out.attachment_skips.is_empty(), "{:?}", out.attachment_skips);
+
+        let paper = vault.join(&out.paths[0]);
+        assert!(paper.join("10_5555_abc.pdf").is_file());
+        assert!(paper.join("attachments").join("Online Appendix.pdf").is_file());
+
+        let raw = fs::read_to_string(paper.join("marks").join("annotations.json")).unwrap();
+        let items: Vec<Value> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(items.len(), 2, "{raw}");
+        let main = items
+            .iter()
+            .find(|i| i["annotation"]["id"] == "zotero-HLKEY001")
+            .unwrap();
+        let supp = items
+            .iter()
+            .find(|i| i["annotation"]["id"] == "zotero-HLKEY009")
+            .unwrap();
+        assert_eq!(main["annotation"]["custom"]["sourcePdfKey"], "main");
+        assert_eq!(
+            supp["annotation"]["custom"]["sourcePdfKey"],
+            "attachments/Online Appendix.pdf"
+        );
+        // Same Zotero rect, different page height: y = height - top.
+        assert!(
+            (main["annotation"]["rect"]["origin"]["y"].as_f64().unwrap() - 30.0).abs() < 0.5,
+            "{main}"
+        );
+        assert!(
+            (supp["annotation"]["rect"]["origin"]["y"].as_f64().unwrap() - 330.0).abs() < 0.5,
+            "the supplement mark must be measured against its own page: {supp}"
+        );
+
+        // A second migration adds nothing and moves nothing.
+        let again = migrate_zotero(args(), |_c, _t, _p| {}, None, NoteShellMode::Standard)
+            .await
+            .unwrap();
+        assert_eq!(again.attachments_added, 0);
+        assert_eq!(again.annotations_added, 0);
+        assert_eq!(again.annotations_moved, 0);
+        let raw = fs::read_to_string(paper.join("marks").join("annotations.json")).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<Value>>(&raw).unwrap().len(), 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn remigration_moves_untouched_misplaced_marks_and_protects_edited_ones() {
+        let base = std::env::temp_dir().join(format!("motif-zmig-move-{}", now_nanos()));
+        let vault = base.join("vault");
+        let zdir = base.join("zotero");
+        let storage = zdir.join("storage").join("BBBB2222");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&storage).unwrap();
+        fs::write(storage.join("paper.pdf"), one_page_pdf_sized(200, 100)).unwrap();
+        let appendix = zdir.join("Online Appendix.pdf");
+        fs::write(&appendix, one_page_pdf_sized(200, 400)).unwrap();
+        {
+            let conn = Connection::open(zdir.join("zotero.sqlite")).unwrap();
+            conn.execute_batch(SEED_SQL).unwrap();
+            conn.execute_batch(&format!(
+                "DELETE FROM itemAnnotations;
+                 INSERT INTO items VALUES (14,2,'DDDD4444'),(19,4,'HLKEY009'),(21,4,'HLKEY010');
+                 INSERT INTO itemAttachments VALUES (14,10,2,'application/pdf','{}');
+                 INSERT INTO itemAnnotations VALUES
+                    (19,14,1,'Untouched passage','','#5fb236','1','00002',
+                     '{{\"pageIndex\":0,\"rects\":[[20,50,80,70]]}}'),
+                    (21,14,1,'Edited passage','','#5fb236','1','00003',
+                     '{{\"pageIndex\":0,\"rects\":[[30,60,90,80]]}}');",
+                appendix.display()
+            ))
+            .unwrap();
+        }
+        let args = |annotations: bool| ZoteroMigrateArgs {
+            vault_path: vault.to_string_lossy().to_string(),
+            zotero_dir: zdir.to_string_lossy().to_string(),
+            parent_dir: Some("papers".into()),
+            copy_pdfs: true,
+            preserve_collections: false,
+            include_collections: None,
+            include_items: None,
+            prefer_collection: None,
+            migrate_notes: false,
+            migrate_annotations: annotations,
+        };
+
+        // Import the files first, without marks.
+        let out = migrate_zotero(args(false), |_c, _t, _p| {}, None, NoteShellMode::Standard)
+            .await
+            .unwrap();
+        let paper = vault.join(&out.paths[0]);
+        let main_pdf = fs::read(paper.join("10_5555_abc.pdf")).unwrap();
+
+        // Recreate what an earlier build wrote: both appendix marks measured
+        // against the main PDF, with no source recorded. One of them is then
+        // edited in the reader.
+        let marks: Vec<ZoteroPdfMark> = {
+            let conn = Connection::open(zdir.join("zotero.sqlite")).unwrap();
+            read_annotations(&conn, 10).unwrap()
+        };
+        assert_eq!(marks.len(), 2);
+        let mut legacy = zotero_highlight_items(&main_pdf, &marks).unwrap();
+        for item in &mut legacy {
+            item["annotation"]["custom"]
+                .as_object_mut()
+                .unwrap()
+                .remove("sourcePdfKey");
+        }
+        legacy
+            .iter_mut()
+            .find(|i| i["annotation"]["id"] == "zotero-HLKEY010")
+            .unwrap()["annotation"]["contents"] = json!("my own note");
+        fs::create_dir_all(paper.join("marks")).unwrap();
+        fs::write(
+            paper.join("marks").join("annotations.json"),
+            format!("{}\n", serde_json::to_string_pretty(&legacy).unwrap()),
+        )
+        .unwrap();
+
+        let out = migrate_zotero(args(true), |_c, _t, _p| {}, None, NoteShellMode::Standard)
+            .await
+            .unwrap();
+        assert_eq!(out.annotations_moved, 1, "only the untouched mark moves");
+        assert_eq!(out.annotations_added, 0);
+        assert!(
+            out.attachment_skips
+                .iter()
+                .any(|s| s.file_name == "zotero-HLKEY010"
+                    && s.reason == ZoteroPdfSkipReason::AnnotationEdited),
+            "{:?}",
+            out.attachment_skips
+        );
+
+        let raw = fs::read_to_string(paper.join("marks").join("annotations.json")).unwrap();
+        let items: Vec<Value> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(items.len(), 2, "no mark is duplicated: {raw}");
+        let moved = items
+            .iter()
+            .find(|i| i["annotation"]["id"] == "zotero-HLKEY009")
+            .unwrap();
+        assert_eq!(
+            moved["annotation"]["custom"]["sourcePdfKey"],
+            "attachments/Online Appendix.pdf"
+        );
+        assert!(
+            (moved["annotation"]["rect"]["origin"]["y"].as_f64().unwrap() - 330.0).abs() < 0.5,
+            "geometry is re-measured on the appendix: {moved}"
+        );
+        let kept = items
+            .iter()
+            .find(|i| i["annotation"]["id"] == "zotero-HLKEY010")
+            .unwrap();
+        assert_eq!(kept["annotation"]["contents"], "my own note");
+        assert!(
+            kept["annotation"]["custom"]["sourcePdfKey"].is_null(),
+            "an edited mark is left exactly as the user has it: {kept}"
+        );
+
+        // Running again neither moves it twice nor reconsiders the edited one.
+        let again = migrate_zotero(args(true), |_c, _t, _p| {}, None, NoteShellMode::Standard)
+            .await
+            .unwrap();
+        assert_eq!(again.annotations_moved, 0);
+        assert_eq!(again.annotations_added, 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn title_only_stays_untrusted_but_zotero_id_allows_backfill_without_doi() {
+        use crate::features::paper::zotero::sync::sync_zotero;
+        let temp = tempfile::tempdir().unwrap();
+        let vault = temp.path().join("vault");
+        let zdir = temp.path().join("zotero");
+        let storage = zdir.join("storage/BBBB2222");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&storage).unwrap();
+        fs::write(storage.join("paper.pdf"), one_page_pdf()).unwrap();
+        let db = zdir.join("zotero.sqlite");
+        Connection::open(&db).unwrap().execute_batch(SEED_SQL).unwrap();
+        let mut record = papers::PaperRecord::local_pdf(
+            "local".into(), "Attention Is All You Need".into(),
+        ).at_path("papers/local");
+        let paper = vault.join(&record.path);
+        fs::create_dir_all(&paper).unwrap();
+        papers::upsert_paper(&vault, &record).unwrap();
+        let migrate = || {
+            let mut args = zotero_migrate_args(&vault, &zdir, false, false);
+            args.copy_pdfs = true;
+            migrate_zotero(args, |_, _, _| {}, None, NoteShellMode::Standard)
+        };
+        let out = migrate().await.unwrap();
+        assert_eq!(out.attachment_skips[0].reason, ZoteroPdfSkipReason::TitleMatchOnly);
+        for _ in 0..2 {
+            let args = serde_json::from_value(json!({
+                "vaultPath": vault, "zoteroDir": zdir, "pushNotes": false, "pullNotes": false,
+            })).unwrap();
+            let out = sync_zotero(args, |_, _, _| {}).unwrap();
+            assert_eq!(out.attachment_skips[0].reason, ZoteroPdfSkipReason::TitleMatchOnly);
+            assert!(!paper.join("local.pdf").exists());
+            assert!(!paper.join(".zotero-pdfs.json").exists());
+        }
+        record.zotero_item_id = Some(10);
+        papers::upsert_paper(&vault, &record).unwrap();
+        let out = migrate().await.unwrap();
+        assert!(paper.join("local.pdf").is_file());
+        assert_eq!(out.copied_pdfs, 1);
+    }
+
+    #[tokio::test]
+    async fn pull_finds_new_pdfs_regardless_of_watermark_and_routes_marks_independently() {
+        use crate::features::paper::zotero::sync::sync_zotero;
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let vault = base.join("vault");
+        let zdir = base.join("zotero");
+        let storage = zdir.join("storage").join("BBBB2222");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&storage).unwrap();
+        fs::write(storage.join("paper.pdf"), one_page_pdf()).unwrap();
+        let db = zdir.join("zotero.sqlite");
+        Connection::open(&db).unwrap().execute_batch(SEED_SQL).unwrap();
+        let args = ZoteroMigrateArgs {
+            vault_path: vault.to_string_lossy().into_owned(),
+            zotero_dir: zdir.to_string_lossy().into_owned(),
+            parent_dir: None,
+            copy_pdfs: true,
+            preserve_collections: false,
+            include_collections: None,
+            include_items: None,
+            prefer_collection: None,
+            migrate_notes: false,
+            migrate_annotations: false,
+        };
+        let result = migrate_zotero(args, |_, _, _| {}, None, NoteShellMode::Standard)
+            .await
+            .unwrap();
+        let paper = vault.join(&result.paths[0]);
+        let extra = zdir.join("storage").join("EXTRA123");
+        fs::create_dir_all(&extra).unwrap();
+        fs::write(extra.join("Appendix.pdf"), one_page_pdf_sized(200, 400)).unwrap();
+        Connection::open(&db).unwrap().execute_batch(
+            "INSERT INTO items VALUES (14,2,'EXTRA123');
+             INSERT INTO itemAttachments VALUES (14,10,0,'application/pdf','storage:Appendix.pdf');
+             UPDATE itemAnnotations SET parentItemID=14,
+                position='{\"pageIndex\":0,\"rects\":[[20,50,80,70]]}';"
+        ).unwrap();
+        let pull = |copy: Option<bool>, marks: bool| {
+            let mut args = json!({
+                "vaultPath": vault, "zoteroDir": zdir, "pushNotes": false,
+                "pullMetadata": false, "pullNotes": false, "pullAnnotations": marks
+            });
+            if let Some(enabled) = copy {
+                args["pullAttachments"] = json!(enabled);
+            }
+            let result = sync_zotero(serde_json::from_value(args).unwrap(), |_, _, _| {}).unwrap();
+            serde_json::to_value(result).unwrap()
+        };
+        let appendix = paper.join("attachments/Appendix.pdf");
+        let sidecar = paper.join("marks/annotations.json");
+        pull(Some(false), true);
+        assert!(!appendix.exists());
+        assert!(!sidecar.exists(), "never put missing attachment marks on the main PDF");
+        let copied = pull(None, false);
+        assert_eq!(copied["attachmentsAdded"], 1, "{copied}");
+        assert!(appendix.is_file() && !sidecar.exists());
+        let routed = pull(Some(false), true);
+        assert_eq!(routed["annotationsPulled"], 1);
+        assert_eq!(routed["annotationsAdded"], 1);
+        let items: Value = serde_json::from_slice(&fs::read(&sidecar).unwrap()).unwrap();
+        assert_eq!(items[0]["annotation"]["custom"]["sourcePdfKey"], "attachments/Appendix.pdf");
+        assert_eq!(items[0]["annotation"]["rect"]["origin"]["y"], 330.0);
+        let again = pull(None, true);
+        assert_eq!(again["annotationsAdded"], 0);
+        assert_eq!(again["attachmentsAdded"], 0);
+        Connection::open(&db).unwrap().execute_batch("INSERT INTO deletedItems VALUES (14)").unwrap();
+        pull(None, true);
+        assert!(appendix.exists(), "Zotero deletion must never delete local files");
+    }
+
     /// MediaBox [0 0 200 100], enough for PDFium to map a user-space rect.
     fn one_page_pdf() -> Vec<u8> {
+        one_page_pdf_sized(200, 100)
+    }
+
+    /// Same, with an explicit page box so a test can tell which PDF a mark was
+    /// measured against (the y flip depends on page height).
+    fn one_page_pdf_sized(width: u32, height: u32) -> Vec<u8> {
         let content = "BT /F1 12 Tf 20 60 Td (Hello) Tj ET\n";
         let objects = [
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R \
-              /Resources << /Font << /F1 5 0 R >> >> >>"
-                .to_string(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Contents 4 0 R \
+                  /Resources << /Font << /F1 5 0 R >> >> >>"
+            ),
             format!(
                 "<< /Length {} >>\nstream\n{content}endstream",
                 content.len()

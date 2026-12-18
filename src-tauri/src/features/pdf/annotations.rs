@@ -5,7 +5,9 @@ use crate::core::error::{ApiResult, AppError};
 
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-fn write_if_current(paper: &Path, expected: Option<&str>, data: &str) -> Result<bool, AppError> {
+/// Atomically replace `marks/annotations.json` only when it still holds
+/// `expected` (the Zotero importer merges under the same lock as the viewer).
+pub(crate) fn write_if_current(paper: &Path, expected: Option<&str>, data: &str) -> Result<bool, AppError> {
     let _lock = WRITE_LOCK
         .lock()
         .map_err(|_| AppError::message("PDF annotation writer is unavailable"))?;

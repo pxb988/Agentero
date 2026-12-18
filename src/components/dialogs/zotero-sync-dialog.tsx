@@ -7,6 +7,7 @@ import {
 	Toggle,
 	useZoteroDirDetect,
 } from "@/components/dialogs/zotero-dialog-shared";
+import { ZoteroPdfReport } from "@/components/dialogs/zotero-pdf-report";
 import { Button } from "@/components/ui/button";
 import {
 	Dialog,
@@ -31,6 +32,7 @@ const OPTS_KEY = "motif.zotero.sync.opts";
 type SavedOpts = {
 	pullMetadata: boolean;
 	pullNotes: boolean;
+	pullAttachments: boolean;
 	pullAnnotations: boolean;
 	pushNotes: boolean;
 	dir: string;
@@ -38,6 +40,7 @@ type SavedOpts = {
 const DEFAULT_OPTS: SavedOpts = {
 	pullMetadata: true,
 	pullNotes: true,
+	pullAttachments: true,
 	pullAnnotations: true,
 	pushNotes: true,
 	dir: "",
@@ -66,6 +69,7 @@ export function ZoteroSyncDialog({
 	const [dir, setDir] = useState<string | null>(null);
 	const [pullMetadata, setPullMetadata] = useState(saved.pullMetadata);
 	const [pullNotes, setPullNotes] = useState(saved.pullNotes);
+	const [pullAttachments, setPullAttachments] = useState(saved.pullAttachments);
 	const [pullAnnotations, setPullAnnotations] = useState(saved.pullAnnotations);
 	const [pushNotes, setPushNotes] = useState(saved.pushNotes);
 	// One-shot recovery option: re-push every linked paper regardless of the
@@ -117,6 +121,7 @@ export function ZoteroSyncDialog({
 		writeJsonStorage(OPTS_KEY, {
 			pullMetadata,
 			pullNotes,
+			pullAttachments,
 			pullAnnotations,
 			pushNotes,
 			dir,
@@ -130,6 +135,7 @@ export function ZoteroSyncDialog({
 				zoteroDir: dir,
 				pullMetadata,
 				pullNotes,
+				pullAttachments,
 				pullAnnotations,
 				pushNotes,
 				forcePush,
@@ -197,6 +203,7 @@ export function ZoteroSyncDialog({
 										})}
 									</li>
 								) : null}
+								<ZoteroPdfReport result={result} />
 								{result.notesPushed > 0 ? (
 									<li>
 										{t("sidebar:zoteroSync.summaryNotesPushed", {
@@ -286,6 +293,13 @@ export function ZoteroSyncDialog({
 									onChange={setPullNotes}
 									disabled={busy}
 									label={t("sidebar:zoteroSync.pullNotes")}
+								/>
+								<Toggle
+									id="zsync-pull-attachments"
+									checked={pullAttachments}
+									onChange={setPullAttachments}
+									disabled={busy}
+									label={t("sidebar:zoteroSync.pullAttachments")}
 								/>
 								<Toggle
 									id="zsync-pull-annotations"
