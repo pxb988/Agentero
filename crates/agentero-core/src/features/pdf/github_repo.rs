@@ -473,7 +473,7 @@ fn abstract_span(body: &str) -> Option<(usize, usize)> {
     let lower = body.to_ascii_lowercase();
     let start = find_cue(&lower, "abstract").or_else(|| body.find("摘要"))?;
     let rel = following_section(&lower[start..]).unwrap_or_else(|| (lower.len() - start).min(2500));
-    let end = (start + rel).min(body.len());
+    let end = body.floor_char_boundary(start + rel);
     let nearby = body[..start]
         .char_indices()
         .rev()
