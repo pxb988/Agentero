@@ -554,12 +554,8 @@ async fn migrate_one(
 
     let options = PdfImportOptions {
         copy: flags.copy_pdfs,
+        marks: flags.migrate_annotations,
         scope: flags.scope,
-    };
-    let marks = if flags.migrate_annotations {
-        &item.annotations[..]
-    } else {
-        &[]
     };
     if let Some((mut path, trusted)) = dedup.find(item.item_id, &meta) {
         let mut relocated = false;
@@ -577,7 +573,7 @@ async fn migrate_one(
             && notes_md.is_file()
             && append_markdown_blocks(&notes_md, &blocks);
         let outcome = import_item_pdfs(
-            &dir, item.item_key.as_deref(), &item.attachments, marks, trusted, options,
+            &dir, item.item_key.as_deref(), &item.attachments, &item.annotations, trusted, options,
         )?;
         report.copied_pdfs += usize::from(outcome.main_added);
         report.record_pdfs(&path, &meta.title, outcome);
@@ -648,7 +644,7 @@ async fn migrate_one(
     dedup.insert(&record, &path_rel);
 
     let pdf_import = import_item_pdfs(
-        &paper_dir, item.item_key.as_deref(), &item.attachments, marks, true, options,
+        &paper_dir, item.item_key.as_deref(), &item.attachments, &item.annotations, true, options,
     )?;
     let copied = pdf_import.main_added;
     report.record_pdfs(&path_rel, &meta.title, pdf_import);
@@ -2775,6 +2771,7 @@ mod tests {
                 pdf: pdf.clone(),
                 source_pdf_key: "main".into(),
                 previous_paths: Vec::new(),
+                verify_pdf: None,
             },
         )]);
         let persist = || persist_routed_highlights(&dir, &routes, &marks, Some(&pdf)).unwrap();

@@ -82,10 +82,13 @@ pub(crate) fn persist_routed_highlights(
             }
         };
         let owned: Vec<ZoteroPdfMark> = group.iter().map(|m| (*m).clone()).collect();
-        let items = zotero_highlight_items(&pdf, &owned).unwrap_or_else(|err| {
+        let mut items = zotero_highlight_items(&pdf, &owned).unwrap_or_else(|err| {
             log::warn!("zotero marks: cannot map {}: {err}", route.pdf.display());
             Vec::new()
         });
+        if let Some(zotero_copy) = &route.verify_pdf {
+            items = same_place_in(items, &pdf, zotero_copy, &owned);
+        }
         if items.len() != owned.len() {
             let placed: HashSet<_> = items.iter().filter_map(annotation_id).collect();
             for mark in &owned {
@@ -202,6 +205,33 @@ fn merge_into_sidecar(
     ))
 }
 
+/// Zotero attachment key → how many of its annotations the sidecar holds on
+/// the main PDF. Builds before per-attachment routing put every mark there,
+/// so this shows which attachment a pre-ledger main PDF was copied from.
+/// An unreadable sidecar is no evidence; the import then assumes nothing.
+pub(crate) fn main_mark_owners(
+    paper_dir: &Path,
+    annotations: &[ZoteroPdfMark],
+) -> HashMap<String, usize> {
+    let items = read_sidecar(paper_dir)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
+        .unwrap_or_default();
+    let on_main: HashSet<String> = items
+        .iter()
+        .filter(|item| source_key_of(item) == MAIN_PDF_KEY)
+        .filter_map(annotation_id)
+        .collect();
+    let mut owners = HashMap::new();
+    for mark in annotations.iter().filter(|mark| on_main.contains(&mark.id)) {
+        if let Some(key) = &mark.attachment_key {
+            *owners.entry(key.clone()).or_insert(0) += 1;
+        }
+    }
+    owners
+}
+
 /// A deleted PDF may still own user annotations even without a ledger.
 pub(crate) fn reserved_pdf_paths(paper_dir: &Path) -> Result<HashSet<String>, AppError> {
     let Some(raw) = read_sidecar(paper_dir)? else {
@@ -288,7 +318,7 @@ fn same_mark(stored: &Value, fresh: &Value) -> bool {
         // The reader rewrote this mark at some point.
         return false;
     }
-    for field in ["type", "strokeColor", "opacity", "contents", "pageIndex"] {
+    for field in ["type", "strokeColor", "opacity", "contents"] {
         if a.get(field) != b.get(field) {
             return false;
         }
@@ -299,7 +329,47 @@ fn same_mark(stored: &Value, fresh: &Value) -> bool {
     if a.pointer("/custom/paletteKey") != b.pointer("/custom/paletteKey") {
         return false;
     }
-    same_geometry(a.get("rect"), b.get("rect"))
+    same_place(stored, fresh)
+}
+
+/// Keep the marks that `other` (Zotero's current copy of the PDF) puts on the
+/// same page at the same place as `vault_pdf` does. A different page count
+/// means pages were added or removed, so page N is not the same page and
+/// nothing is kept.
+fn same_place_in(
+    items: Vec<Value>,
+    vault_pdf: &[u8],
+    other: &Path,
+    marks: &[ZoteroPdfMark],
+) -> Vec<Value> {
+    use agentero_core::features::pdf::text::extract_text;
+    let page_count = |pdf: &[u8]| extract_text(pdf, Some(&[]), 0).map(|text| text.page_count);
+    let theirs = fs::read(other).map_err(AppError::from).and_then(|pdf| {
+        if page_count(&pdf)? != page_count(vault_pdf)? {
+            return Ok(Vec::new());
+        }
+        zotero_highlight_items(&pdf, marks)
+    });
+    let theirs = match theirs {
+        Ok(theirs) => theirs,
+        Err(err) => {
+            log::warn!("zotero marks: cannot map {}: {err}", other.display());
+            return Vec::new();
+        }
+    };
+    items
+        .into_iter()
+        .filter(|item| {
+            let id = annotation_id(item);
+            theirs.iter().any(|t| annotation_id(t) == id && same_place(item, t))
+        })
+        .collect()
+}
+
+fn same_place(a: &Value, b: &Value) -> bool {
+    let (a, b) = (&a["annotation"], &b["annotation"]);
+    a.get("pageIndex") == b.get("pageIndex")
+        && same_geometry(a.get("rect"), b.get("rect"))
         && same_geometry(a.get("segmentRects"), b.get("segmentRects"))
 }
 

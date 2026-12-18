@@ -135,14 +135,14 @@ pub(crate) fn pull(
         if opts.pull_attachments || (opts.annotations && !item.annotations.is_empty()) {
             let options = PdfImportOptions {
                 copy: opts.pull_attachments,
+                marks: opts.annotations,
                 scope,
             };
-            let marks = if opts.annotations { &item.annotations[..] } else { &[] };
             match import_item_pdfs(
                 &vault.join(&record.path),
                 item.item_key.as_deref(),
                 &item.attachments,
-                marks,
+                &item.annotations,
                 !title_only,
                 options,
             ) {

@@ -8,7 +8,7 @@
 
 use super::db::{pdf_dest_name, ZoteroPdfMark};
 use super::pdf_ledger::{EntryState, Ledger, LedgerEntry, MAIN_PDF_KEY};
-use super::pdf_marks::persist_routed_highlights;
+use super::pdf_marks::{main_mark_owners, persist_routed_highlights};
 use super::pdfs::{choose_main, ZoteroPdfAttachment};
 use crate::core::error::AppError;
 use agentero_core::features::paper::capabilities::probe_paper_caps;
@@ -80,6 +80,46 @@ pub(crate) struct MarkRoute {
     /// `"main"` or the paper-relative path, matching the viewer's scope key.
     pub source_pdf_key: String,
     pub previous_paths: Vec<String>,
+    /// Zotero's current copy when it differs from `pdf`. A mark is written only
+    /// where both files put it on the same page at the same place.
+    pub verify_pdf: Option<PathBuf>,
+}
+
+/// Where one attachment's marks go, and what the ledger should record for it.
+struct Target {
+    key: String,
+    /// Measure against this file instead of the local one at `key`.
+    measure_pdf: Option<PathBuf>,
+    verify_pdf: Option<PathBuf>,
+    /// Hash of the local file to record for a new attachment (`None`: no row).
+    record_sha: Option<String>,
+}
+
+impl Target {
+    /// The vault file at `key`.
+    fn local(key: String, record_sha: Option<String>) -> Self {
+        Self { key, measure_pdf: None, verify_pdf: None, record_sha }
+    }
+
+    /// A pre-ledger main PDF copied from `source`, which Zotero changed since.
+    fn legacy_main(source: &Path, main_sha: String) -> Self {
+        Self {
+            key: MAIN_PDF_KEY.to_string(),
+            measure_pdf: None,
+            verify_pdf: Some(source.to_owned()),
+            record_sha: Some(main_sha),
+        }
+    }
+
+    /// No vault copy: the paper's marks measured on Zotero's own file.
+    fn zotero_main(source: &Path) -> Self {
+        Self {
+            key: MAIN_PDF_KEY.to_string(),
+            measure_pdf: Some(source.to_owned()),
+            verify_pdf: None,
+            record_sha: None,
+        }
+    }
 }
 
 /// Load once per pass. An absent file in a category disabled on this device
@@ -93,6 +133,9 @@ pub(crate) fn vault_scope(vault: &Path) -> SyncScope {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PdfImportOptions {
     pub copy: bool,
+    /// Import the item's annotations (they are still read as evidence of
+    /// which attachment an older build copied as the main PDF).
+    pub marks: bool,
     pub scope: SyncScope,
 }
 
@@ -114,17 +157,23 @@ pub(crate) fn import_item_pdfs(
     paper_dir: &Path,
     parent_key: Option<&str>,
     attachments: &[ZoteroPdfAttachment],
-    marks: &[ZoteroPdfMark],
+    annotations: &[ZoteroPdfMark],
     trusted: bool,
     mut opts: PdfImportOptions,
 ) -> Result<PdfImportOutcome, AppError> {
     opts.copy &= trusted;
+    let marks = if opts.marks { annotations } else { &[] };
     let mut out = if opts.copy || !marks.is_empty() {
-        sync_paper_pdfs(paper_dir, parent_key, attachments, opts)?
+        let owners = main_mark_owners(paper_dir, annotations);
+        sync_paper_pdfs(paper_dir, parent_key, attachments, &owners, opts)?
     } else {
         PdfImportOutcome::default()
     };
     if !trusted {
+        // A title collision may be another paper of the same page size, so
+        // only a byte-identical local PDF can take its marks.
+        out.routes
+            .retain(|_, route| route.verify_pdf.is_none() && route.pdf.starts_with(paper_dir));
         out.main_warning = None;
         out.skips = attachments
             .iter()
@@ -177,6 +226,13 @@ impl LocalPdfs {
         Ok(local)
     }
 
+    fn sha_of(&self, key: &str) -> Option<&String> {
+        self.by_hash
+            .iter()
+            .find(|(_, keys)| keys.iter().any(|k| k == key))
+            .map(|(sha, _)| sha)
+    }
+
     fn add(&mut self, key: String, path: PathBuf) -> Result<(), AppError> {
         let sha = hash_file(&path)?;
         self.by_hash.entry(sha).or_default().push(key.clone());
@@ -223,6 +279,7 @@ pub(crate) fn sync_paper_pdfs(
     paper_dir: &Path,
     parent_key: Option<&str>,
     attachments: &[ZoteroPdfAttachment],
+    main_owners: &HashMap<String, usize>,
     opts: PdfImportOptions,
 ) -> Result<PdfImportOutcome, AppError> {
     let mut out = PdfImportOutcome::default();
@@ -234,6 +291,11 @@ pub(crate) fn sync_paper_pdfs(
     let mut local = LocalPdfs::read(paper_dir)?;
     local.reconcile(&mut ledger, opts.scope);
     let main_index = choose_main(attachments);
+    let shas: Vec<Option<String>> = attachments
+        .iter()
+        .map(|att| att.path.as_deref().and_then(|path| hash_file(path).ok()))
+        .collect();
+    let legacy_main = legacy_main_owner(&local, &original, &ledger, attachments, &shas, main_owners);
     // Process the winner first: an earlier byte-identical supplement must not
     // cause the chosen main PDF to be adopted under attachments/ instead.
     let order = main_index
@@ -260,16 +322,13 @@ pub(crate) fn sync_paper_pdfs(
             out.skips.push(skip(att, reason));
             continue;
         };
-        let Ok(sha) = hash_file(source) else {
+        let Some(sha) = shas[index].clone() else {
             out.skips.push(skip(att, ZoteroPdfSkipReason::CopyFailed));
             continue;
         };
-        let key = if let Some(entry) = entry {
-            if entry.sha256 != sha {
-                out.skips.push(skip(att, ZoteroPdfSkipReason::SourceChanged));
-                continue;
-            }
-            let Some(key) = local.matching_key(&sha, entry.path.as_deref()) else {
+        let target = if let Some(entry) = entry {
+            // Resolve the content that was imported, not Zotero's current copy.
+            let Some(key) = local.matching_key(&entry.sha256, entry.path.as_deref()) else {
                 let reason = if entry.path.as_ref().is_some_and(|p| local.paths.contains_key(p)) {
                     ZoteroPdfSkipReason::LocallyChanged
                 } else {
@@ -278,7 +337,14 @@ pub(crate) fn sync_paper_pdfs(
                 out.skips.push(skip(att, reason));
                 continue;
             };
-            key.clone()
+            let mut target = Target::local(key.clone(), None);
+            if entry.sha256 != sha {
+                // Never overwrite the vault copy; marks still follow it where
+                // the two files agree on the page geometry.
+                out.skips.push(skip(att, ZoteroPdfSkipReason::SourceChanged));
+                target.verify_pdf = Some(source.clone());
+            }
+            target
         } else if ledger.content_tombstoned(&sha) {
             out.skips.push(skip(att, ZoteroPdfSkipReason::LocallyRemoved));
             continue;
@@ -286,10 +352,24 @@ pub(crate) fn sync_paper_pdfs(
             if ledger.path_claimed_by_other(key, &att.key) {
                 out.skips.push(skip(att, ZoteroPdfSkipReason::Duplicate));
             }
-            key.clone()
+            Target::local(key.clone(), Some(sha))
+        } else if let Some((_, main_sha)) = legacy_main.as_ref().filter(|(i, _)| *i == index) {
+            // An older build copied this attachment as the main PDF (its marks
+            // are there) and Zotero's file changed since. Copying it again
+            // would duplicate the paper and pull its marks off the main PDF.
+            out.skips.push(skip(att, ZoteroPdfSkipReason::SourceChanged));
+            Target::legacy_main(source, main_sha.clone())
         } else if !opts.copy {
             out.skips.push(skip(att, ZoteroPdfSkipReason::CopyDisabled));
-            continue;
+            if Some(index) != main_index
+                || local.paths.contains_key(MAIN_PDF_KEY)
+                || ledger.main_tombstoned()
+            {
+                continue;
+            }
+            // As before multi-PDF import: without a copy the main attachment's
+            // marks still belong to the paper, measured on Zotero's file.
+            Target::zotero_main(source)
         } else {
             let as_main = Some(index) == main_index
                 && !local.paths.contains_key(MAIN_PDF_KEY)
@@ -316,18 +396,19 @@ pub(crate) fn sync_paper_pdfs(
             };
             local.by_hash.insert(sha.clone(), vec![key.clone()]);
             local.paths.insert(key.clone(), dest);
-            key
+            Target::local(key, Some(sha))
         };
-        let pdf = local.paths[&key].clone();
-        if opts.copy && entry.is_none() {
+        let Target { key, measure_pdf, verify_pdf, record_sha } = target;
+        if let Some(sha) = record_sha.filter(|_| opts.copy && entry.is_none()) {
             ledger.upsert(LedgerEntry::present(
                 parent_key.map(str::to_owned),
                 att.key.clone(),
                 key.clone(),
-                fs::metadata(&pdf)?.len(),
+                fs::metadata(&local.paths[&key])?.len(),
                 sha,
             ));
         }
+        let pdf = measure_pdf.unwrap_or_else(|| local.paths[&key].clone());
         let previous_paths = ledger.entry(&att.key)
             .map(|entry| entry.previous_paths.clone())
             .unwrap_or_default();
@@ -335,6 +416,7 @@ pub(crate) fn sync_paper_pdfs(
             pdf,
             source_pdf_key: key,
             previous_paths,
+            verify_pdf,
         });
     }
 
@@ -356,6 +438,33 @@ pub(crate) fn sync_paper_pdfs(
         ledger.save(paper_dir)?;
     }
     Ok(out)
+}
+
+/// The attachment an older build copied as the main PDF, when Zotero's file
+/// has changed since: no ledger row and no current attachment accounts for
+/// the main PDF's bytes, but the sidecar holds that attachment's marks on it
+/// (`main_owners`). Without such marks the main PDF may never have come from
+/// Zotero, so nothing is assumed. Returns the index and the main PDF's hash.
+fn legacy_main_owner(
+    local: &LocalPdfs,
+    ledger_before_pass: &Ledger,
+    ledger: &Ledger,
+    attachments: &[ZoteroPdfAttachment],
+    shas: &[Option<String>],
+    main_owners: &HashMap<String, usize>,
+) -> Option<(usize, String)> {
+    if ledger_before_pass.has_main() || ledger.main_tombstoned() {
+        return None;
+    }
+    let main_sha = local.sha_of(MAIN_PDF_KEY)?;
+    if shas.iter().flatten().any(|sha| sha == main_sha) {
+        return None;
+    }
+    (0..attachments.len())
+        .filter(|&i| shas[i].is_some())
+        .filter_map(|i| main_owners.get(&attachments[i].key).map(|&marks| (i, marks)))
+        .max_by_key(|&(i, marks)| (marks, std::cmp::Reverse(attachments[i].item_id)))
+        .map(|(i, _)| (i, main_sha.clone()))
 }
 
 /// A failed or racing copy never leaves a partial PDF or replaces a user file.
@@ -483,8 +592,10 @@ mod tests {
                 &self.paper,
                 Some("PARENT01"),
                 atts,
+                &HashMap::new(),
                 PdfImportOptions {
                     copy,
+                    marks: false,
                     scope: SyncScope::all(),
                 },
             )
@@ -538,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn changed_pdfs_are_not_overwritten_or_used_for_marks() {
+    fn changed_pdfs_are_not_overwritten_and_marks_are_verified_against_both_copies() {
         let fx = Fixture::new("replaced");
         let atts = [fx.att(11, "paper.pdf", "main"), fx.att(12, "appendix.PDF", "more")];
         fx.run(&atts, true);
@@ -546,7 +657,12 @@ mod tests {
         let local = fx.paper.join("attachments/appendix.PDF");
         fs::write(&local, "local edit").unwrap();
         let out = fx.run(&atts, true);
-        assert!(out.routes.is_empty());
+        // The vault main keeps its route; its marks are checked against the
+        // new Zotero copy. The locally edited supplement gets none.
+        assert_eq!(out.routes.len(), 1);
+        let route = &out.routes["KEY00011"];
+        assert_eq!(route.source_pdf_key, "main");
+        assert_eq!(route.verify_pdf.as_deref(), atts[0].path.as_deref());
         assert!(out.skips.iter().any(|s| s.reason == ZoteroPdfSkipReason::LocallyChanged));
         assert!(out.skips.iter().any(|s| s.reason == ZoteroPdfSkipReason::SourceChanged));
         assert_eq!(fs::read(local).unwrap(), b"local edit");
@@ -783,8 +899,10 @@ mod tests {
             &fx.paper,
             None,
             &[fx.att(11, "paper.pdf", "main")],
+            &HashMap::new(),
             PdfImportOptions {
                 copy: true,
+                marks: false,
                 scope: SyncScope::all(),
             },
         );
@@ -839,8 +957,10 @@ mod tests {
         fs::remove_file(fx.paper.join("attachments/appendix.pdf")).unwrap();
         sync_paper_pdfs(
             &fx.paper, Some("PARENT01"), &atts,
+            &HashMap::new(),
             PdfImportOptions {
                 copy: true,
+                marks: false,
                 scope: SyncScope { attachments: false, ..SyncScope::all() },
             },
         ).unwrap();
