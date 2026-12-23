@@ -164,23 +164,27 @@ pub async fn parse_body_with_engine(
         credentials,
     };
     if engine.id() != "local" {
-        match engine.parse(&ctx).await {
+        let fallback = match engine.parse(&ctx).await {
             Ok(outcome) if !outcome.markdown.trim().is_empty() => return Ok(outcome),
-            Ok(_) => messages.push(format!(
+            Ok(_) => format!(
                 "{}: empty markdown; falling back to local parser",
                 engine.id()
-            )),
+            ),
             Err(e) => {
                 let msg = e.to_string();
                 if msg.contains(super::CANCELLED_MESSAGE) {
                     return Err(e);
                 }
-                messages.push(format!(
+                format!(
                     "{} failed: {msg}; falling back to local parser",
                     engine.id()
-                ));
+                )
             }
-        }
+        };
+        // Task messages are not persisted; the log is where a silent fallback
+        // to the lower-quality local parse stays diagnosable.
+        log::warn!(target: "agentero::paper", "body parse {}: {fallback}", pdf_path.display());
+        messages.push(fallback);
     }
     local::LocalBodyEngine.parse(&ctx).await
 }
