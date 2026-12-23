@@ -310,6 +310,25 @@ pub fn client_with(
         .map_err(|e| AppError::message(format!("http client: {e}")))
 }
 
+/// [`client`] that uses no proxy at all: not the configured one, not the
+/// detected system one, not `HTTP(S)_PROXY`. Only for retrying a request
+/// whose proxied attempt failed in transport, when the proxy itself may be
+/// rejecting the host. `connect_timeout` keeps a proxy-only network from
+/// hanging on the direct route.
+pub fn direct_client(
+    timeout: Duration,
+    connect_timeout: Duration,
+) -> Result<reqwest::Client, AppError> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .connect_timeout(connect_timeout)
+        .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::limited(DEFAULT_REDIRECT_LIMIT))
+        .build()
+        .map_err(|e| AppError::message(format!("http client: {e}")))
+}
+
 /// [`client_with`] impersonating a browser with a cookie jar.
 ///
 /// Article origins (and the WAFs in front of them) answer bot User-Agents with

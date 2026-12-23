@@ -36,6 +36,9 @@ const MINERU_BASE_URL: &str = "https://mineru.net";
 const MINERU_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const MINERU_JOB_DEADLINE: Duration = Duration::from_secs(600);
 const MINERU_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Connect budget for the direct retry of a result download, so a network
+/// that only reaches the internet through the proxy fails fast.
+const MINERU_DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// MinerU's cloud parser rejects a single job above this page count. Larger
 /// PDFs are submitted as `1-200`, `201-400`, … and merged locally.
 const MINERU_CLOUD_PAGE_LIMIT: u32 = 200;
@@ -1550,11 +1553,50 @@ async fn run_cloud_extract(
 
     // 3) Download the result zip (presigned URL, no auth header).
     progress("downloading", None, None);
-    let zip_response = client
-        .get(&zip_url)
-        .send()
-        .await
-        .map_err(|e| AppError::message(format!("MinerU result download failed: {e}")))?;
+    // Only a proxy Agentero knows about opens the direct retry. A macOS system
+    // proxy that reqwest picks up on its own (desktop builds enable its
+    // `system-proxy` feature) is not visible here, and a TUN-mode proxy
+    // intercepts the direct route too; both need a DIRECT rule in the proxy.
+    let direct = match http::effective_proxy_url() {
+        Some(_) => Some(http::direct_client(
+            MINERU_REQUEST_TIMEOUT,
+            MINERU_DIRECT_CONNECT_TIMEOUT,
+        )?),
+        None => None,
+    };
+    fetch_cloud_result_zip(client, direct.as_ref(), &zip_url).await
+}
+
+/// Download the cloud batch result zip. When the proxied request fails before
+/// any response arrives and `direct` is given (a proxy is in effect), retry
+/// once without the proxy: a proxy rule set can reject the result CDN host
+/// (Clash `DOMAIN-KEYWORD,openx,REJECT` also matches
+/// `cdn-mineru.openxlab.org.cn`). An HTTP status is the server's answer and is
+/// not retried.
+async fn fetch_cloud_result_zip(
+    client: &reqwest::Client,
+    direct: Option<&reqwest::Client>,
+    zip_url: &str,
+) -> Result<Vec<u8>, AppError> {
+    let zip_response = match client.get(zip_url).send().await {
+        Ok(response) => response,
+        Err(proxied_err) => {
+            let Some(direct) = direct else {
+                return Err(AppError::message(format!(
+                    "MinerU result download failed: {proxied_err}"
+                )));
+            };
+            log::warn!(
+                target: "agentero::layout::hosted",
+                "mineru result download through the proxy failed ({proxied_err}); retrying without the proxy"
+            );
+            direct.get(zip_url).send().await.map_err(|e| {
+                AppError::message(format!(
+                    "MinerU result download failed: {e} (through the proxy: {proxied_err})"
+                ))
+            })?
+        }
+    };
     let zip_status = zip_response.status();
     if !zip_status.is_success() {
         return Err(AppError::message(format!(
@@ -2721,5 +2763,114 @@ mod tests {
             .collect();
         assert!(labels.contains(&"image"), "labels: {labels:?}");
         assert!(labels.contains(&"text"), "labels: {labels:?}");
+    }
+
+    /// Serve `response` to every connection on a loopback port; returns the
+    /// base URL and a counter of accepted connections.
+    fn serve_raw(
+        response: &'static [u8],
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(response);
+            }
+        });
+        (base, hits)
+    }
+
+    /// A client that sends every request, loopback included, through `proxy`.
+    fn proxied_client(proxy: &str) -> reqwest::Client {
+        reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(proxy).unwrap())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+    }
+
+    /// A proxy rule set can reject the result CDN host (Clash
+    /// `DOMAIN-KEYWORD,openx,REJECT` also matches `cdn-mineru.openxlab.org.cn`):
+    /// the proxy accepts the connection and closes it. The public zip must
+    /// still arrive, so the body parse does not fall back to the local parser.
+    #[tokio::test]
+    async fn result_download_retries_without_proxy_after_the_proxy_rejects() {
+        use std::sync::atomic::Ordering;
+        let (zip_base, zip_hits) =
+            serve_raw(b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\nPKzipped");
+        // Empty write: the proxy hangs up without answering, like a REJECT.
+        let (proxy, proxy_hits) = serve_raw(b"");
+        let direct = http::direct_client(Duration::from_secs(5), Duration::from_secs(5)).unwrap();
+
+        let zip = fetch_cloud_result_zip(
+            &proxied_client(&proxy),
+            Some(&direct),
+            &format!("{zip_base}/pdf/result.zip"),
+        )
+        .await
+        .expect("a proxy rejection must fall back to a direct download");
+
+        assert_eq!(zip, b"PKzipped");
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            1,
+            "tried the proxy first"
+        );
+        assert_eq!(zip_hits.load(Ordering::SeqCst), 1, "then fetched directly");
+    }
+
+    /// Without a direct fallback (no proxy in effect) there is nothing to
+    /// route around: the transport error surfaces as before, after a single
+    /// attempt.
+    #[tokio::test]
+    async fn result_download_without_a_direct_fallback_does_not_retry() {
+        use std::sync::atomic::Ordering;
+        let (dead, hits) = serve_raw(b"");
+
+        let err = fetch_cloud_result_zip(
+            &reqwest::Client::builder().no_proxy().build().unwrap(),
+            None,
+            &format!("{dead}/pdf/result.zip"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(err.starts_with("MinerU result download failed: "), "{err}");
+        assert!(!err.contains("through the proxy"), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    /// An HTTP status that came back through the proxy is an answer, not a
+    /// blocked route, so the direct client is never tried.
+    #[tokio::test]
+    async fn result_download_does_not_retry_an_http_status() {
+        use std::sync::atomic::Ordering;
+        let (zip_base, zip_hits) =
+            serve_raw(b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\nPKzipped");
+        let (proxy, _) = serve_raw(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n");
+        let direct = http::direct_client(Duration::from_secs(5), Duration::from_secs(5)).unwrap();
+
+        let err = fetch_cloud_result_zip(
+            &proxied_client(&proxy),
+            Some(&direct),
+            &format!("{zip_base}/pdf/result.zip"),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "MinerU result download failed (HTTP 404 Not Found)"
+        );
+        assert_eq!(zip_hits.load(Ordering::SeqCst), 0);
     }
 }
